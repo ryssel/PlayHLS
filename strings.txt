@@ -4,7 +4,7 @@ PLUGIN_PLAYHLS
 	EN	PlayHLS
 
 PLUGIN_PLAYHLS_DESC
-	EN	PlayHLS plugin plays HLS streams using LMS no external trasncoding.
+	EN	PlayHLS plugin plays HLS streams using LMS no external trasncoding. Patched 2.12.1: live streams retry on transient HTTP errors instead of stopping.
 	
 PLUGIN_PLAYHLS_ERROR_SCAN_MEDIA_PLAYLIST
 	EN	Error scanning HLS Media playlist
