@@ -43,6 +43,11 @@ use bytes;
 use constant PRE_FETCH         => 4; # number of chunks to prefetch
 use constant REFETCH_INTERVAL  => 6; # Default 6 sec to refetch playlist if chunk size is unknown.
 use constant HTTP_GET_TIMEOUT  => 30;
+# Live streams: tolerate transient CDN errors (e.g. 404 on a segment or playlist) instead of closing the stream.
+use constant PL_MAX_RETRIES    => 10; # consecutive failed playlist fetches before giving up
+use constant PL_RETRY_DELAY    => 3;  # secs between playlist retries
+use constant CHUNK_MAX_RETRIES => 3;  # attempts per segment before skipping it (live) or aborting (VOD)
+use constant CHUNK_RETRY_DELAY => 1;  # secs between segment retries
 use constant IO_SELECT_FIXED => (Slim::Utils::Versions->compareVersions($::VERSION, '7.9.1') >= 0);
 
 my $log = logger('plugin.playhls');
@@ -274,11 +279,17 @@ sub _fetchPL {
 					sub {
 							my ($body, $hdr) = @_;
 							if ($hdr->{'Status'} eq '200') {
+								${*$self}{'_pl_failcount'} = 0;
 								_parsePL($body, $hdr, $self, $url, $start, $old_refetch);
 							} elsif ( $hdr->{'Status'} == 597 ) {   # Error try again quickly  - 597 is broken pipe - faked error due to HTTP 1.1. 
                                     $log->error("Error -  Fetch HLS error HTTP status = ". $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'});
                             		${*$self}{'_pl_refetch'} = time() + 0.5;
                                     ${*$self}{'_pl_url'}     = $url;
+							} elsif ( !${*$self}{'_pl_noupdate'} && ++${*$self}{'_pl_failcount'} <= PL_MAX_RETRIES ) {
+								# Live stream - transient error, keep playing from buffered chunks and retry the playlist
+								$log->warn("Retry " . ${*$self}{'_pl_failcount'} . "/" . PL_MAX_RETRIES . " in " . PL_RETRY_DELAY . "s - Fetch HLS error HTTP status = ". $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'});
+								${*$self}{'_pl_refetch'} = time() + PL_RETRY_DELAY;
+								${*$self}{'_pl_url'}     = $url;
 							} else {
 								$log->error("Closing stream - Fetch HLS error HTTP status = ". $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'});
 						  		${*$self}{'_pl_refetch'} = time() + REFETCH_INTERVAL;
@@ -460,24 +471,42 @@ sub _fetchChunk {
 								delete $chunk->{'fetching'};
 								delete $chunk->{'requestobj'};
 								$chunk->{'chunkref'} = \$body;
-							} elsif ( $hdr->{'Status'} == 504) {
-								$log->error("Retrying after  Server error fetching [$chunk->{chunknum}] Status=" . $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
-								delete $chunk->{'fetching'};
-								delete $chunk->{'requestobj'};
-							} elsif ( ($hdr->{'Status'} >= 400) && ($hdr->{'Status'} <= 511)) {
-								$log->error("Aborting stream - fatal error fetching [$chunk->{chunknum}] Status=" . $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
-								$log->error("Failed URL: ".$hdr->{'URL'} );
-								$self->close;
-								delete $chunk->{'fetching'};
-								delete $chunk->{'requestobj'};
 							} else {
-								$log->error("Retrying after error fetching [$chunk->{chunknum}] Status=" . $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
 								delete $chunk->{'fetching'};
 								delete $chunk->{'requestobj'};
-							}; 	
+								my $status = $hdr->{'Status'};
+								my $fatal  = ($status >= 400 && $status <= 511 && $status != 504);
+								my $tries  = ++$chunk->{'failcount'};
+
+								if ($tries < CHUNK_MAX_RETRIES || (!$fatal && ${*$self}{'_pl_noupdate'})) {
+									# Retry after a short delay (VOD keeps the original unlimited retry for non-fatal errors)
+									$log->warn("Retry $tries/" . CHUNK_MAX_RETRIES . " after error fetching [$chunk->{chunknum}] Status=$status Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
+									$chunk->{'retry_at'} = Time::HiRes::time() + CHUNK_RETRY_DELAY;
+								} elsif (!${*$self}{'_pl_noupdate'}) {
+									# Live stream - skip the missing segment (short audio gap) rather than stopping playback
+									$log->error("Skipping segment [$chunk->{chunknum}] after $tries attempts Status=$status Reason: ". $hdr->{'Reason'} . " URL: " . $hdr->{'URL'});
+									$self->_skipChunk($chunk);
+								} else {
+									$log->error("Aborting stream - fatal error fetching [$chunk->{chunknum}] Status=$status Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
+									$log->error("Failed URL: ".$hdr->{'URL'} );
+									$self->close;
+								}
+							};
 						}
 			);
 	}
+}
+
+#
+# Drop a segment that could not be fetched from the live chunk list so playback continues with the next one.
+#
+sub _skipChunk {
+	my $self  = shift;
+	my $chunk = shift;
+	my $chunks = ${*$self}{'_chunks'};
+
+	@$chunks = grep { $_ != $chunk } @$chunks;
+	${*$self}{'_played'} = $chunk->{'chunknum'} if ($chunk->{'chunknum'} > ${*$self}{'_played'});
 }
 
 sub isRemote { 1 }
@@ -690,7 +719,8 @@ sub sysread {
 	
 	for my $i (0 .. PRE_FETCH) {
 		my $new = $chunks->[$i];
-		if ($new && !$new->{'chunkref'} && !$new->{'fetching'}) {
+		if ($new && !$new->{'chunkref'} && !$new->{'fetching'}
+			&& (!$new->{'retry_at'} || Time::HiRes::time() >= $new->{'retry_at'})) {
 			$self->_fetchChunk($new);
 			last;
 		}
