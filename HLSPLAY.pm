@@ -26,6 +26,7 @@ use base qw(IO::Handle);
 
 use Slim::Utils::Errno;
 use Slim::Utils::Log;
+use Slim::Utils::Prefs;
 
 use MyAnyEvent::HTTPhls;
 use Plugins::PlayHLS::HLSmpeg2;
@@ -65,7 +66,11 @@ use constant IO_SELECT_FIXED => (Slim::Utils::Versions->compareVersions($::VERSI
 my $log = logger('plugin.playhls');
 
 # Backup media playlist URL per primary media playlist URL, filled in by HLSPL when it parses a master playlist.
+# Also kept in the plugin's prefs, so a stream resumed after an LMS restart (which does not read the master
+# playlist again) still has its backup.
+use constant BACKUP_SAVED_MAX => 50;   # media playlists remembered in prefs
 my %backupFor;
+my $prefs = preferences('plugin.playhls');
 
 sub _plainUrl {
 	my $url = shift;
@@ -77,16 +82,37 @@ sub _plainUrl {
 
 sub setBackupUrl {
 	my ($class, $primary, $backup) = @_;
+	$primary = _plainUrl($primary);
+	$backup  = _plainUrl($backup) if defined $backup;
+
 	if (defined $backup) {
-		$backupFor{_plainUrl($primary)} = _plainUrl($backup);
+		$backupFor{$primary} = $backup;
 	} else {
-		delete $backupFor{_plainUrl($primary)};
+		delete $backupFor{$primary};
 	}
+
+	# remember it across restarts; write only when something changed
+	my $saved = $prefs->get('backup_urls');
+	$saved = {} unless ref $saved eq 'HASH';
+	my $old = $saved->{$primary};
+	return if (defined $backup ? ($old && $old->[0] eq $backup && time() - $old->[1] < 86400) : !$old);
+	my %new = %$saved;
+	if (defined $backup) {
+		$new{$primary} = [ $backup, time() ];
+		my @oldest = sort { $new{$a}[1] <=> $new{$b}[1] } keys %new;
+		delete $new{shift @oldest} while keys %new > BACKUP_SAVED_MAX;
+	} else {
+		delete $new{$primary};
+	}
+	$prefs->set('backup_urls', \%new);
 }
 
 sub backupUrlFor {
 	my ($class, $primary) = @_;
-	return $backupFor{_plainUrl($primary)};
+	$primary = _plainUrl($primary);
+	return $backupFor{$primary} if exists $backupFor{$primary};
+	my $saved = $prefs->get('backup_urls');
+	return (ref $saved eq 'HASH' && ref $saved->{$primary} eq 'ARRAY') ? $saved->{$primary}[0] : undef;
 }
 
 Slim::Player::ProtocolHandlers->registerHandler('hlsplay', __PACKAGE__);
@@ -203,8 +229,9 @@ sub new {
 	${*$self}{'_media_sequence_no'} = 0;
 	${*$self}{'_tl'} = {};   # timeline of this stream, see _tlObserve
 
-	if (my $backup = $backupFor{$url}) {
-		$log->info("Backup stream available: $backup");
+	my $backup = __PACKAGE__->backupUrlFor($url);
+	$log->info($backup ? "Backup stream available: $backup" : "No backup stream known for $url");
+	if ($backup) {
 		${*$self}{'_bk'} = {
 			'url'       => $backup,
 			'tl'        => {},
@@ -812,23 +839,36 @@ sub _useBackup {
 	return 0 unless ${*$self}{'_hls_transport'} eq 'MPEG2TS-ADTS';
 	return 0 unless defined $self->_chunkTime($chunk);
 
-	# Audio the player can still get before this chunk: what is left of the chunk being played, plus the
-	# chunks after it that are already here (playback cannot pass one that is still missing)
+	$chunk->{'backup'}      = 1;
+	$chunk->{'bk_tries'}    = 0;
+	$chunk->{'bk_deadline'} = $self->_backupDeadline($chunk);
+	$self->_backupAttempt($chunk);
+	return 1;
+}
+
+#
+# When a chunk waiting for the backup must be ready: from the audio the player can still get before it.
+# That is what is left of the chunk being played, plus the chunks after it that are here or are themselves
+# being filled from the backup. Playback cannot pass a chunk that is simply still missing.
+#
+sub _backupDeadline {
+	my ($self, $chunk) = @_;
 	my $ahead = 0;
 	for my $c (@{${*$self}{'_chunks'}}) {
-		last if $c == $chunk || !$c->{'chunkref'};
-		my $size = length(${$c->{'chunkref'}} // '');
-		$ahead += ($c->{'nextpos'} && $size) ? $c->{'len'} * (1 - $c->{'nextpos'} / $size) : $c->{'len'};
+		last if $c == $chunk;
+		if ($c->{'chunkref'}) {
+			my $size = length(${$c->{'chunkref'}} // '');
+			$ahead += ($c->{'nextpos'} && $size) ? $c->{'len'} * (1 - $c->{'nextpos'} / $size) : $c->{'len'};
+		} elsif ($c->{'backup'}) {
+			$ahead += $c->{'len'};
+		} else {
+			last;
+		}
 	}
 	my $wait = $ahead - 2;
 	$wait = BACKUP_MIN_WAIT if $wait < BACKUP_MIN_WAIT;
 	$wait = BACKUP_MAX_WAIT if $wait > BACKUP_MAX_WAIT;
-
-	$chunk->{'backup'}      = 1;
-	$chunk->{'bk_tries'}    = 0;
-	$chunk->{'bk_deadline'} = Time::HiRes::time() + $wait;
-	$self->_backupAttempt($chunk);
-	return 1;
+	return Time::HiRes::time() + $wait;
 }
 
 # Still waiting for the backup (not skipped or filled meanwhile)
@@ -848,6 +888,11 @@ sub _backupAttempt {
 	my $self  = shift;
 	my $chunk = shift;
 	my $bk    = ${*$self}{'_bk'};
+
+	if (Time::HiRes::time() >= $chunk->{'bk_deadline'}) {
+		$self->_backupFailed($chunk, 'deadline passed');
+		return;
+	}
 
 	$chunk->{'fetching'} = 1;
 	delete $chunk->{'retry_at'};
@@ -884,10 +929,8 @@ sub _backupAttempt {
 			$self->_backupFailed($chunk, $ok ? 'no matching segment in backup playlist' : 'backup playlist could not be fetched');
 			return;
 		}
-		if ($now >= $chunk->{'bk_deadline'}) {
-			$self->_backupFailed($chunk, 'no time left to fetch backup segments');
-			return;
-		}
+		# Segments found: fetch them even if the deadline has just passed; sysread drops the chunk
+		# only if the player needs it before they arrive.
 
 		$self->_fetchBackupSegments($chunk, \@parts, $t);
 	});
@@ -938,8 +981,9 @@ sub _assembleBackup {
 
 	return $self->_backupFailed($chunk, 'no backup segment could be fetched') unless @$parts;
 
-	my $key = ${*$self}{'_adts_key'};
-	if (defined $key && grep { $_->{'info'}{'key'} ne $key } @$parts) {
+	my $key = $self->_streamAdtsKey;
+	return $self->_backupFailed($chunk, 'audio format of the stream not known yet') unless defined $key;
+	if (grep { $_->{'info'}{'key'} ne $key } @$parts) {
 		return $self->_backupFailed($chunk, "backup audio format differs ($parts->[0]{info}{key}, stream $key)");
 	}
 
@@ -955,12 +999,33 @@ sub _assembleBackup {
 	$chunk->{'chunkref'} = $data;
 }
 
+# Audio format (ADTS profile/sampling/channels) of this stream: remembered from sysread, or taken from a fetched chunk
+sub _streamAdtsKey {
+	my $self = shift;
+	return ${*$self}{'_adts_key'} if defined ${*$self}{'_adts_key'};
+	for my $c (@{${*$self}{'_chunks'}}) {
+		next unless $c->{'chunkref'} && !$c->{'backup'};
+		my $adts = $c->{'adts'} ? $c->{'chunkref'}
+			: Plugins::PlayHLS::HLSmpeg2::ParseMPEG2chunk(${$c->{'chunkref'}}, ${*$self}{'_hls_mpeg2_audio_pid'}, ${*$self}{'_hls_mpeg2_metadata_pid'});
+		my $info = _adtsFrames($adts) or next;
+		return ${*$self}{'_adts_key'} = $info->{'key'};
+	}
+	return;
+}
+
 sub _backupFailed {
 	my ($self, $chunk, $why) = @_;
 	return unless $self->_backupPending($chunk);
 	$log->error("Skipping segment [$chunk->{chunknum}] - backup stream failed: $why");
 	delete $chunk->{'fetching'};
 	$self->_skipChunk($chunk);
+
+	# later chunks waiting for the backup counted on this one being played first
+	for my $c (@{${*$self}{'_chunks'}}) {
+		next unless $c->{'backup'} && !$c->{'chunkref'};
+		my $deadline = $self->_backupDeadline($c);
+		$c->{'bk_deadline'} = $deadline if $deadline < $c->{'bk_deadline'};
+	}
 }
 
 #

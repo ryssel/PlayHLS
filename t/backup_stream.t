@@ -139,8 +139,9 @@ sub stream {
 	my %o = @_;
 	%ROUTE = (); @GETS = ();
 	# normal: seq 100, chunks 101..105 at T + i*SEG; backup: seq 50, starts 2 s earlier (whole-second PDT)
-	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [200, "TS"] for 0 .. 4;
+	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [200, segdata("N" . (101 + $_))] for 0 .. 4;
 	$ROUTE{"https://cdn/live/s/n-102.ts"} = [404, ''];
+	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [404, ''] for $o{normal_404} ? (0 .. 4) : ();
 	my $bn = $o{backup_segments} // 6;
 	$ROUTE{$B} = [200, playlist(50, $T - 2, $bn, 'b')] unless $o{no_backup_pl};
 	$ROUTE{"https://cdn/live/s-b/b-" . (50 + $_) . ".ts"} = [200, segdata("B" . (51 + $_))] for 0 .. 5;
@@ -231,6 +232,42 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	my $weak = $s; Scalar::Util::weaken($weak); undef $s; @pending = ();
 	t('S4e stream object freed after close', !defined $weak);
 }
+{   # 4f two missing in a row: one being filled from the backup counts as audio ahead; a skip tightens later deadlines
+	my $s = stream(); my ($a, $b, $c) = map { chunk($s, $_) } 103, 104, 105;
+	my @pending;
+	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
+		my %a = @_[0 .. $#_ - 1]; if ($a{GET} eq $B) { push @pending, $_[-1]; return 1 } $real->(@_) } };
+	fail3($s, $a);                                       # 103 waits for the backup playlist
+	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
+	$s->_fetchChunk($c); fail3($s, $c);                  # 105 fails too; 104 is here
+	t('S4f later missing chunk counts the earlier backup chunk (6.83 + 6.83 - 2 s)', near($c->{bk_deadline} - Time::HiRes::time(), 2 * 6.82667 - 2, 0.5));
+	$s->_backupFailed($a, 'test');                       # 103 given up
+	t('S4f after skipping 103 the deadline of 105 is tightened (6.83 - 2 s)', !chunk($s, 103) && near($c->{bk_deadline} - Time::HiRes::time(), 6.82667 - 2, 0.5));
+}
+{   # 4g deadline passes while the last backup playlist fetch is under way: found segments are still used
+	my $s = stream(); my $c = chunk($s, 103);
+	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
+		my %a = @_[0 .. $#_ - 1]; $c->{bk_deadline} = Time::HiRes::time() - 0.1 if $a{GET} eq $B; $real->(@_) } };
+	fail3($s, $c);
+	t('S4g segments found after the deadline: chunk still filled', $c->{chunkref} && labels(${$c->{chunkref}}) == 320);
+	my $s2 = stream(); my $c2 = chunk($s2, 103); fail3($s2, $c2); delete $c2->{chunkref}; delete $c2->{adts};
+	$c2->{bk_deadline} = Time::HiRes::time() - 0.1; @GETS = (); $s2->_backupAttempt($c2);
+	t('S4g attempt that starts after the deadline: skipped without fetching', !chunk($s2, 103) && !@GETS);
+}
+{   # 4h audio format of the stream unknown (nothing fetched yet) -> no splice
+	my $s = stream(normal_404 => 1); fail3($s, chunk($s, 103));
+	t('S4h stream format unknown: skipped', !chunk($s, 103));
+}
+{   # 4i backup mapping survives a restart through prefs, and is not rewritten on every play
+	my $p = 'https://x/live/a/pl.m3u8'; my $w0 = $Slim::Utils::Prefs::WRITES;
+	$C->setBackupUrl("hlsplays://x/live/a/pl.m3u8|", "hlsplays://x/live/a-b/pl.m3u8|");
+	$C->setBackupUrl("hlsplays://x/live/a/pl.m3u8|", "hlsplays://x/live/a-b/pl.m3u8|");
+	t('S4i saved once in prefs', $Slim::Utils::Prefs::WRITES == $w0 + 1 && $Slim::Utils::Prefs::STORE{'plugin.playhls'}{backup_urls}{$p}[0] eq 'https://x/live/a-b/pl.m3u8');
+	$Slim::Utils::Prefs::STORE{'plugin.playhls'}{backup_urls}{'https://y/z.m3u8'} = ['https://y/z-b.m3u8', time];   # saved before a restart
+	t('S4i backup known from prefs only (after restart)', ($C->backupUrlFor('hlsplays://y/z.m3u8|') // '') eq 'https://y/z-b.m3u8');
+	$C->setBackupUrl("hlsplays://x/live/a/pl.m3u8|", undef);
+	t('S4i removed when the master has no backup any more', !exists $Slim::Utils::Prefs::STORE{'plugin.playhls'}{backup_urls}{$p});
+}
 {   # 4c timeline poll interval follows the backup playlist length
 	my $s = stream(backup_segments => 3); ${*$s}{_bk}{next_poll} = 0; ${*$s}{_pl_refetch} = undef;
 	my $buf; $s->sysread($buf, 10);
@@ -287,6 +324,13 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	$master =~ s/(BANDWIDTH=324857,CODECS=")mp4a.40.2("\n2118698-b)/${1}mp4a.40.5$2/;
 	@items = Plugins::PlayHLS::HLSPL->read($master, undef, 'https://h/hls/live/master.m3u8');
 	t('master: different codec is not a backup', !defined $C->backupUrlFor($items[0]{url}));
+	my $m2 = join "\n", '#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=96000', 'a/pl.m3u8', '#EXT-X-STREAM-INF:BANDWIDTH=96000', 'b/pl.m3u8', '';
+	@items = Plugins::PlayHLS::HLSPL->read($m2, undef, 'https://n/m.m3u8');
+	t('master without CODECS: no backup', !defined $C->backupUrlFor($items[0]{url}));
+	my $m3 = join "\n", '#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=96000,CODECS="mp4a.40.2",AUDIO="en"', 'a/pl.m3u8',
+		'#EXT-X-STREAM-INF:BANDWIDTH=96000,CODECS="mp4a.40.2",AUDIO="da"', 'b/pl.m3u8', '';
+	@items = Plugins::PlayHLS::HLSPL->read($m3, undef, 'https://n2/m.m3u8');
+	t('master: other attribute differs (AUDIO group): no backup', !defined $C->backupUrlFor($items[0]{url}));
 }
 
 print "$ok passed, $fail failed\n"; exit($fail ? 1 : 0);
