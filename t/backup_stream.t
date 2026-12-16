@@ -63,7 +63,7 @@ sub playlist { my ($seq, $pdt, $n, $prefix) = @_;
 {   # timeline narrows with whole-second PDTs of different rounding, then jumps reset it
 	my $tl = {}; my $T0 = 1797409800.37;   # true start of chunk 1
 	for my $k (0 .. 40) {
-		my @segs = map { my $n = $k + $_; { chunknum => $n + 1, pdt => undef, pdtq => 1, len => $SEG } } 0 .. 9;
+		my @segs = map { my $n = $k + $_; { chunknum => $n + 1, pdt => undef, pdtq => 1, len => $SEG, lenq => 5e-6 } } 0 .. 9;
 		my $first = $T0 + $k * $SEG; my $pdt = int($first);   # truncated PDT of first segment
 		$segs[$_]{pdt} = $pdt + $_ * $SEG for 0 .. 9;
 		$C->can('_tlObserve')->($tl, \@segs);
@@ -71,9 +71,24 @@ sub playlist { my ($seq, $pdt, $n, $prefix) = @_;
 	my $err = $C->can('_tlError')->($tl); my $est = $C->can('_tlTime')->($tl, 45);
 	t(sprintf('timeline narrows (+/- %.3f)', $err), $err < 0.1);
 	t('timeline contains truth (bias = half interval at most)', $est - $err - 1e-9 <= $T0 + 44 * $SEG + 0.5 && $T0 + 44 * $SEG <= $est + $err);
-	my @segs = map { { chunknum => 50 + $_, pdt => 1797500000 + $_ * $SEG, pdtq => 1 } } 0 .. 3;
+	my @segs = map { { chunknum => 50 + $_, pdt => 1797500000 + $_ * $SEG, pdtq => 1, lenq => 5e-6 } } 0 .. 3;
 	$C->can('_tlObserve')->($tl, \@segs);
 	t('timeline: unknown reference restarts', $tl->{n} == 1 && near($C->can('_tlError')->($tl), 0.5));
+}
+for my $v ([6.82667, 5e-6], [6.827, 5e-4]) {   # rounded EXTINF vs 6.826666.. real: a long run must not drift out of its own interval and restart
+	my ($extinf, $lenq) = @$v;
+	my $tl = {}; my $T0 = 1797409800.37; my $resets = 0; my $n = 0; my $bad = 0;
+	for my $k (0 .. 600) {   # ~68 min at one observation per segment
+		my $first = $T0 + $k * $SEG; my $pdt = int($first);
+		my @segs = map { { chunknum => $k + $_ + 1, pdt => $pdt + $_ * $extinf, pdtq => 1, lenq => $lenq } } 0 .. 299;
+		$C->can('_tlObserve')->($tl, \@segs);
+		$resets++ if $tl->{n} <= $n; $n = $tl->{n};
+		my $truth = $T0 + ($k + 299) * $SEG; my $est = $C->can('_tlTime')->($tl, $k + 300); my $err = $C->can('_tlError')->($tl);
+		my $bias = 299 * abs($extinf - $SEG);   # the PDT is for the first segment, the reference is 299 rounded EXTINFs later
+		$bad++ if $k > 60 && ($truth < $est - $err - $bias - 0.002 || $truth > $est + $err || $err > 0.06);
+	}
+	t("timeline with EXTINF $extinf: no restart in 600 observations ($resets)", $resets == 0);
+	t(sprintf("timeline with EXTINF $extinf: stays narrow and right (+/- %.3f, %d misses)", $C->can('_tlError')->($tl), $bad), $bad == 0);
 }
 {
 	my $d = adts('a') . adts('bb'); my $i = $C->can('_adtsFrames')->(\$d);

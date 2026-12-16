@@ -57,6 +57,7 @@ use constant BACKUP_TIMEOUT       => 10; # HTTP timeout for backup playlist and 
 use constant BACKUP_MAX_TRIES     => 5;  # attempts to get full coverage from the backup before using what there is
 use constant BACKUP_RETRY_DELAY   => 2;  # secs between those attempts
 use constant BACKUP_CACHE_SIZE    => 6;  # backup segments kept (parsed) for reuse by neighbouring missing segments
+use constant TL_DRIFT             => 1e-4; # allowed drift of media time against PDT wall clock (100 ppm), see _tlObserve
 use constant IO_SELECT_FIXED => (Slim::Utils::Versions->compareVersions($::VERSION, '7.9.1') >= 0);
 
 my $log = logger('plugin.playhls');
@@ -496,8 +497,9 @@ sub _parsePDT {
 #   endlist         1 if EXT-X-ENDLIST is present
 #   duration        sum of all EXTINF
 #   next_chunknum   chunknum after the last segment
-#   segments        [ { url, chunknum, len, cum, pdt, pdtq } ] in playlist order, where
+#   segments        [ { url, chunknum, len, lenq, cum, pdt, pdtq } ] in playlist order, where
 #                   chunknum = media sequence + 1 + index (never zero; iHeart stations start with zero),
+#                   lenq     = rounding of the EXTINF value (half its last digit),
 #                   cum      = sum of EXTINF up to and including this segment,
 #                   pdt/pdtq = start time from EXT-X-PROGRAM-DATE-TIME and its resolution, undef without one.
 #
@@ -526,6 +528,8 @@ sub _parseSegments {
 		if ($line =~ /#EXTINF:(.*),/) {
 			my $len = $1;
 			$len = REFETCH_INTERVAL unless defined($len); # set default value if chunk length not given
+			# rounding of the EXTINF value: half its last digit
+			my $lenq = ($len =~ /^\s*\d*\.(\d+)/) ? 0.5 * 10 ** -length($1) : 0.5;
 			$pl{'duration'} += $len;
 
 			my $chunkurl = shift @$lines;
@@ -541,7 +545,7 @@ sub _parseSegments {
 			}
 
 			push @{$pl{'segments'}}, { 'url' => $chunkurl, 'chunknum' => $chunknum, 'len' => $len,
-			                           'cum' => $pl{'duration'}, 'pdt' => $pdt, 'pdtq' => $pdtq };
+			                           'cum' => $pl{'duration'}, 'pdt' => $pdt, 'pdtq' => $pdtq, 'lenq' => $lenq };
 			$pdt += $len if defined $pdt;
 			$chunknum++;
 		}
@@ -600,10 +604,16 @@ sub _tlObserve {
 		$tl->{'n'}  = 1;
 	}
 
-	# Move the reference to the newest segment so it stays in the playlist window
+	# Move the reference to the newest segment so it stays in the playlist window. The start of the new reference
+	# is derived from EXTINF values, which are rounded, and media time can drift against the wall clock of PDT.
+	# Widen the interval by that much, or a narrow interval would soon miss the next observation and restart.
 	my $shift = $start{$last->{'chunknum'}} - $start{$ref};
-	$tl->{'lo'} += $shift;
-	$tl->{'hi'} += $shift;
+	my $slack = abs($shift) * TL_DRIFT;
+	for my $seg (@$segments) {
+		$slack += $seg->{'lenq'} if defined $seg->{'chunknum'} && $seg->{'chunknum'} >= $ref && $seg->{'chunknum'} < $last->{'chunknum'};
+	}
+	$tl->{'lo'} += $shift - $slack;
+	$tl->{'hi'} += $shift + $slack;
 	$tl->{'ref'}   = $last->{'chunknum'};
 	$tl->{'start'} = \%start;
 }
