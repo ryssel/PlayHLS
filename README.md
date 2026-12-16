@@ -59,7 +59,7 @@ encoder and CDN path (HLS spec, section 6.2.3). 2.13.0 uses it to fill the gap:
    with transports other than AAC in MPEG-TS, without `PROGRAM-DATE-TIME`, when the backup also fails, or when the
    audio format differs. If the backup is a little behind, PlayHLS tries again every 2 s.
 5. Playback never waits long for the backup. Each missing segment gets a deadline from the audio buffered ahead
-   of it, between 4 and 20 s (`BACKUP_MIN_WAIT`, `BACKUP_MAX_WAIT`). When the deadline passes, PlayHLS uses the part
+   of it (the rest of the playing segment plus the segments already fetched), between 4 and 20 s (`BACKUP_MIN_WAIT`, `BACKUP_MAX_WAIT`). When the deadline passes, PlayHLS uses the part
    the backup covers, or skips the segment.
 
 The segment numbers on the two streams differ, and their segment boundaries do not line up (on DR they are about
@@ -99,7 +99,7 @@ perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
 These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
-retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (49 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (54 tests) covers the
 timeline, the ADTS cutting, the backup path with its fallbacks, and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.
 

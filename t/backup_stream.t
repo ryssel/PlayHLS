@@ -4,7 +4,7 @@ use strict; use warnings; no warnings 'redefine';
 sub Slim::Utils::Misc::userAgentString {"x"}
 sub Slim::Formats::Playlists::registerParser {}
 sub Slim::Player::ProtocolHandlers::registerHandler {}
-use Slim::Utils::Versions; use IO::Handle; use Time::HiRes; use POSIX ();
+use Slim::Utils::Versions; use IO::Handle; use Time::HiRes; use POSIX (); use Scalar::Util ();
 
 # m3u8Utils / HLSmpeg2 stand-ins: playlists are plain text, "MPEG-TS" segments are already ADTS
 sub Plugins::PlayHLS::m3u8Utils::test_unzip_m3u8 { $_[0] }
@@ -196,6 +196,7 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 {   # 4b deadline follows the audio buffered ahead; the head chunk never waits past it
 	my $s = stream(no_backup_pl => 1); my $c = chunk($s, 105);
 	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
+	chunk($s, 103)->{chunkref} = \'x'; delete chunk($s, 103)->{retry_at};   # 103 and 104 are here
 	$s->_fetchChunk($c); fail3($s, $c);
 	t('S4b two chunks ahead (13.65 s) -> waits 11.65 s', near($c->{bk_deadline} - Time::HiRes::time(), 13.65333 - 2, 0.5) && chunk($s, 105));
 	shift @{${*$s}{_chunks}} for 1 .. 2;   # 103 and 104 played
@@ -205,6 +206,30 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	# a late answer for a skipped chunk does nothing
 	$ROUTE{$B} = [200, playlist(50, $T - 2, 6, 'b')]; delete ${*$s}{_bk}{fetched}; $s->_backupAttempt($c);
 	t('S4b late backup answer after skip: ignored', !$c->{chunkref} && !chunk($s, 105));
+}
+{   # 4d deadline counts only audio still to come: rest of the playing chunk + chunks already fetched
+	my $s = stream(no_backup_pl => 1);
+	my ($a, $b, $c) = map { chunk($s, $_) } 103, 104, 105;
+	$a->{chunkref} = \('x' x 1000); $a->{nextpos} = 900;   # 90% of 103 already sent to the player
+	delete $b->{chunkref}; $b->{fetching} = 1;            # 104 still on its way
+	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
+	$s->_fetchChunk($c); fail3($s, $c);
+	t('S4d deadline ignores played part and chunks not yet fetched -> minimum wait', near($c->{bk_deadline} - Time::HiRes::time(), 4, 0.5));
+	$b->{chunkref} = \'y'; delete $b->{fetching}; delete @$c{qw(backup bk_deadline)};
+	$c->{failcount} = 0; $s->_fetchChunk($c); fail3($s, $c);
+	t('S4d with 104 fetched: 0.68 s of 103 + 6.83 s of 104 - 2 s', near($c->{bk_deadline} - Time::HiRes::time(), 0.1 * 6.82667 + 6.82667 - 2, 0.5));
+}
+{   # 4e closing while the backup playlist request is in flight frees everything (no reference cycle)
+	my $s = stream(); my $c = chunk($s, 103); my @pending;
+	local *Plugins::PlayHLS::HLSPLAY::http_request = sub { my $cb = pop; my %a = @_;
+		if ($a{GET} eq $B) { push @pending, $cb; return bless [], 'Guard' }   # never answers
+		$cb->('', { Status => 404, Reason => 'r', URL => $a{GET} }); 1 };
+	fail3($s, $c);
+	t('S4e backup request in flight, waiter queued', @{${*$s}{_bk}{waiters}} == 1);
+	$s->close;
+	t('S4e close drops backup state', !${*$s}{_bk});
+	my $weak = $s; Scalar::Util::weaken($weak); undef $s; @pending = ();
+	t('S4e stream object freed after close', !defined $weak);
 }
 {   # 4c timeline poll interval follows the backup playlist length
 	my $s = stream(backup_segments => 3); ${*$s}{_bk}{next_poll} = 0; ${*$s}{_pl_refetch} = undef;

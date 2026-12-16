@@ -812,10 +812,13 @@ sub _useBackup {
 	return 0 unless ${*$self}{'_hls_transport'} eq 'MPEG2TS-ADTS';
 	return 0 unless defined $self->_chunkTime($chunk);
 
+	# Audio the player can still get before this chunk: what is left of the chunk being played, plus the
+	# chunks after it that are already here (playback cannot pass one that is still missing)
 	my $ahead = 0;
 	for my $c (@{${*$self}{'_chunks'}}) {
-		last if $c == $chunk;
-		$ahead += $c->{'len'};
+		last if $c == $chunk || !$c->{'chunkref'};
+		my $size = length(${$c->{'chunkref'}} // '');
+		$ahead += ($c->{'nextpos'} && $size) ? $c->{'len'} * (1 - $c->{'nextpos'} / $size) : $c->{'len'};
 	}
 	my $wait = $ahead - 2;
 	$wait = BACKUP_MIN_WAIT if $wait < BACKUP_MIN_WAIT;
@@ -1078,6 +1081,13 @@ sub close {
 	my $self = shift;
 # Just to be safe - explicitly, delete the cookie hash as http_request may still be in progress.
 	delete ${*$self}{'_cookies'};
+# Drop the backup state: cancels its requests (their guards) and the callbacks waiting for them,
+# which refer back to this object and would otherwise keep it alive
+	if (my $bk = delete ${*$self}{'_bk'}) {
+		$bk->{'waiters'} = [];
+		$bk->{'req'}     = {};
+		$bk->{'cache'}   = {};
+	}
 	${*$self}{'_close'} = 1;
 }
 
