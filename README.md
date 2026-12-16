@@ -60,10 +60,11 @@ encoder and CDN path (HLS spec, section 6.2.3). 2.13.0 uses it to fill the gap:
 4. If that is not possible, the segment is skipped as in 2.12.1. This happens with no backup in the master,
    with transports other than AAC in MPEG-TS, without `PROGRAM-DATE-TIME`, when the backup also fails, or when the
    audio format differs. If the backup is a little behind, PlayHLS tries again every 2 s.
-5. Playback never waits long for the backup. Each missing segment gets a deadline from the audio buffered ahead
-   of it (the rest of the playing segment, plus the segments already fetched or being filled from the backup),
-   between 4 and 20 s (`BACKUP_MIN_WAIT`, `BACKUP_MAX_WAIT`). When the deadline passes, PlayHLS uses the part
-   the backup covers, or skips the segment.
+5. Playback never waits long for the backup. Each missing segment may wait as long as the audio buffered ahead
+   of it lasts, less 2 s, and at most 20 s (`BACKUP_MAX_WAIT`). That audio is the rest of the playing segment plus
+   the segments already fetched or being filled from the backup. Requests time out before that. With less than
+   2 s to spare (`BACKUP_MIN_WAIT`), the segment is skipped at once, as in 2.12.1. When the time is up, PlayHLS uses
+   the part the backup covers, or skips the segment.
 
 The segment numbers on the two streams differ, and their segment boundaries do not line up (on DR they are about
 2.5 s apart). That is why the matching uses time and not sequence numbers. On live data from 17 DR channels, a segment rebuilt
@@ -102,7 +103,7 @@ perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
 These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
-retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (64 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (67 tests) covers the
 timeline, the ADTS cutting, the backup path with its fallbacks, and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.
 

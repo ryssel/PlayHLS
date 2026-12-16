@@ -55,9 +55,10 @@ use constant CHUNK_RETRY_DELAY => 1;  # secs between segment retries
 use constant BACKUP_POLL_INTERVAL => 60; # max secs between background fetches of the backup playlist (sharpens its timeline);
                                          # shorter for short playlists, so the reference segment is still there next time
 use constant BACKUP_PL_MAX_AGE    => 2;  # reuse a backup playlist fetched less than this many secs ago
-use constant BACKUP_TIMEOUT       => 5;  # HTTP timeout for backup playlist and segments
-use constant BACKUP_MIN_WAIT      => 4;  # a missing segment waits for the backup at least this long,
-use constant BACKUP_MAX_WAIT      => 20; # at most this long, and otherwise as long as the audio buffered ahead of it lasts (less 2 s)
+use constant BACKUP_TIMEOUT       => 5;  # HTTP timeout for backup playlist and segments (shorter when a deadline is closer)
+use constant BACKUP_MIN_WAIT      => 2;  # a missing segment waits for the backup as long as the audio buffered ahead of it
+                                         # lasts (less 2 s); below this (no time for a round trip) it is skipped at once
+use constant BACKUP_MAX_WAIT      => 20; # and at most this long
 use constant BACKUP_RETRY_DELAY   => 2;  # secs between attempts while the backup does not cover the segment yet
 use constant BACKUP_CACHE_SIZE    => 6;  # backup segments kept (parsed) for reuse by neighbouring missing segments
 use constant TL_DRIFT             => 1e-4; # allowed drift of media time against PDT wall clock (100 ppm), see _tlObserve
@@ -839,9 +840,16 @@ sub _useBackup {
 	return 0 unless ${*$self}{'_hls_transport'} eq 'MPEG2TS-ADTS';
 	return 0 unless defined $self->_chunkTime($chunk);
 
+	# Too little audio ahead of it for a backup round trip: skip at once, as without a backup
+	my $deadline = $self->_backupDeadline($chunk);
+	if (!defined $deadline) {
+		$log->info("No time to use the backup stream for segment [$chunk->{chunknum}] - too little audio buffered ahead of it");
+		return 0;
+	}
+
 	$chunk->{'backup'}      = 1;
 	$chunk->{'bk_tries'}    = 0;
-	$chunk->{'bk_deadline'} = $self->_backupDeadline($chunk);
+	$chunk->{'bk_deadline'} = $deadline;
 	$self->_backupAttempt($chunk);
 	return 1;
 }
@@ -850,6 +858,7 @@ sub _useBackup {
 # When a chunk waiting for the backup must be ready: from the audio the player can still get before it.
 # That is what is left of the chunk being played, plus the chunks after it that are here or are themselves
 # being filled from the backup. Playback cannot pass a chunk that is simply still missing.
+# Returns undef when that leaves no time for a backup round trip.
 #
 sub _backupDeadline {
 	my ($self, $chunk) = @_;
@@ -866,7 +875,7 @@ sub _backupDeadline {
 		}
 	}
 	my $wait = $ahead - 2;
-	$wait = BACKUP_MIN_WAIT if $wait < BACKUP_MIN_WAIT;
+	return if $wait < BACKUP_MIN_WAIT;
 	$wait = BACKUP_MAX_WAIT if $wait > BACKUP_MAX_WAIT;
 	return Time::HiRes::time() + $wait;
 }
@@ -898,7 +907,7 @@ sub _backupAttempt {
 	delete $chunk->{'retry_at'};
 	my $tries = ++$chunk->{'bk_tries'};
 
-	$self->_withBackupPL(BACKUP_PL_MAX_AGE, sub {
+	$self->_withBackupPL(BACKUP_PL_MAX_AGE, $chunk->{'bk_deadline'}, sub {
 		my $ok = shift;
 		return unless $self->_backupPending($chunk);
 		my $now = Time::HiRes::time();
@@ -953,7 +962,7 @@ sub _fetchBackupSegments {
 			$done->();
 			next;
 		}
-		$self->_backupRequest($url, sub {
+		$self->_backupRequest($url, $chunk->{'bk_deadline'}, sub {
 			my ($body, $hdr) = @_;
 			if ($hdr->{'Status'} =~ /^20[01234]$/) {
 				my $adts = Plugins::PlayHLS::HLSmpeg2::ParseMPEG2chunk($body, ${*$self}{'_hls_mpeg2_audio_pid'}, ${*$self}{'_hls_mpeg2_metadata_pid'});
@@ -1023,7 +1032,7 @@ sub _backupFailed {
 	# later chunks waiting for the backup counted on this one being played first
 	for my $c (@{${*$self}{'_chunks'}}) {
 		next unless $c->{'backup'} && !$c->{'chunkref'};
-		my $deadline = $self->_backupDeadline($c);
+		my $deadline = $self->_backupDeadline($c) // Time::HiRes::time();
 		$c->{'bk_deadline'} = $deadline if $deadline < $c->{'bk_deadline'};
 	}
 }
@@ -1033,7 +1042,7 @@ sub _backupFailed {
 # no older than $maxage secs. Requests made while one is in flight share it.
 #
 sub _withBackupPL {
-	my ($self, $maxage, $cb) = @_;
+	my ($self, $maxage, $deadline, $cb) = @_;
 	my $bk = ${*$self}{'_bk'};
 
 	if ($bk->{'fetched'} && Time::HiRes::time() - $bk->{'fetched'} < $maxage) {
@@ -1045,7 +1054,7 @@ sub _withBackupPL {
 	return if $bk->{'pl_busy'};
 	$bk->{'pl_busy'} = 1;
 
-	$self->_backupRequest($bk->{'url'}, sub {
+	$self->_backupRequest($bk->{'url'}, $deadline, sub {
 		my ($body, $hdr) = @_;
 		delete $bk->{'pl_busy'};
 		my $ok = 0;
@@ -1082,14 +1091,22 @@ sub _withBackupPL {
 # HTTP GET for the backup stream. The request guard is kept until the callback has run, so the request
 # is cancelled when the stream object goes away.
 sub _backupRequest {
-	my ($self, $url, $cb) = @_;
+	my ($self, $url, $deadline, $cb) = @_;
 	my $bk = ${*$self}{'_bk'};
+
+	# do not wait longer than the chunk it is for can wait (at least 1 s)
+	my $timeout = BACKUP_TIMEOUT;
+	if (defined $deadline) {
+		my $left = $deadline - Time::HiRes::time();
+		$timeout = $left if $left < $timeout;
+		$timeout = 1 if $timeout < 1;
+	}
 
 	my $id = ++$bk->{'reqid'};
 	my $finished = 0;
 	my $guard = http_request( GET => $url,
 					headers => { 'User-Agent' => $useragentstring, 'Cache-Control' => 'no-cache', 'Pragma' => 'no-cache' },
-					timeout => BACKUP_TIMEOUT,
+					timeout => $timeout,
 					cookie_jar => ${*$self}{'_cookies'},
 					sub {
 						$finished = 1;
@@ -1331,7 +1348,7 @@ sub sysread {
 	if ((my $bk = ${*$self}{'_bk'}) && !${*$self}{'_pl_noupdate'}) {
 		if (Time::HiRes::time() >= $bk->{'next_poll'}) {
 			$bk->{'next_poll'} = Time::HiRes::time() + ($bk->{'poll_interval'} || BACKUP_POLL_INTERVAL);
-			$self->_withBackupPL(0, sub {});
+			$self->_withBackupPL(0, undef, sub {});
 		}
 	}
 

@@ -154,6 +154,8 @@ sub stream {
 		${*$s}{_bk} = { url => $bu, tl => {}, segs => [], cache => {}, cacheq => [], waiters => [], next_poll => 9e9 };
 	}
 	Plugins::PlayHLS::HLSPLAY::_parsePL(playlist(100, $T, 5, 'n'), {}, $s, $N, 0);
+	# a chunk being played ahead of them (audio buffered ahead of 103), unless the test wants 103 at the head
+	unshift @{${*$s}{_chunks}}, { chunknum => 102, len => 6.82667, adts => 1, chunkref => \segdata('N102') } unless $o{at_head};
 	return $s;
 }
 sub chunk { my ($s, $n) = @_; (grep { $_->{chunknum} == $n } @{${*$s}{_chunks}})[0] }
@@ -161,16 +163,17 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 
 {   # 1 normal case: missing chunk 103 rebuilt from backup 53 (from 2.0 s) + 54
 	my $s = stream(); my $c = chunk($s, 103);
-	t('S1 live start keeps last 3 chunks', join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '103,104,105');
+	t('S1 live start keeps last 3 chunks', join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '102,103,104,105');   # 102 = playing
 	t('S1 first try failed', $c->{failcount} == 1 && $c->{retry_at});
 	fail3($s, $c);
 	my @l = labels(${$c->{chunkref} // \''});
 	t('S1 chunk filled from backup', @l == 320);
 	t('S1 starts at nearest frame to 2.0 s into backup segment 53', $l[0] eq 'B53:94' && $l[225] eq 'B53:319' && $l[226] eq 'B54:0' && $l[-1] eq 'B54:93');
-	t('S1 not closed, chunk kept, flagged ADTS', !${*$s}{_close} && @{${*$s}{_chunks}} == 3 && $c->{adts} && !$c->{fetching});
+	t('S1 not closed, chunk kept, flagged ADTS', !${*$s}{_close} && @{${*$s}{_chunks}} == 4 && $c->{adts} && !$c->{fetching});
 	t('S1 normal segment not retried', (grep { $_ eq 'https://cdn/live/s/n-102.ts' } @GETS) == 3);
 
 	# sysread passes it through without MPEG-TS parsing
+	shift @{${*$s}{_chunks}};   # 102 played
 	${*$s}{_pl_refetch} = undef; $PARSED = 0; my $buf = ''; my $n = $s->sysread($buf, 1 << 20);
 	t('S1 sysread returns backup audio unparsed', $n && $PARSED == 0 && $buf eq ${$c->{chunkref}});
 }
@@ -190,17 +193,22 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 {   # 4 backup playlist unavailable -> retries until the deadline, then skip
 	my $s = stream(no_backup_pl => 1); my $c = chunk($s, 103); fail3($s, $c);
 	t('S4 backup PL 404: waits for retry', chunk($s, 103) && $c->{retry_at} && !$c->{fetching});
-	t('S4 deadline = audio ahead (none: first chunk) -> minimum wait', near($c->{bk_deadline} - Time::HiRes::time(), 4, 0.5));
+	t('S4 deadline = audio ahead (102 playing: 6.83 - 2 s)', near($c->{bk_deadline} - Time::HiRes::time(), 6.82667 - 2, 0.5));
 	$c->{bk_deadline} = time + 1; delete $c->{retry_at}; $s->_backupAttempt($c);   # no time for another retry
 	t('S4 skipped when no time is left', !chunk($s, 103) && !${*$s}{_close});
+}
+{   # 4a missing chunk with no audio ahead of it: skipped at once, the backup is not even asked
+	my $s = stream(at_head => 1); my $c = chunk($s, 103); @GETS = ();
+	fail3($s, $c);
+	t('S4a nothing buffered ahead: skipped at once like 2.12.1', !chunk($s, 103) && !grep { /cdn\/live\/s-b/ } @GETS);
 }
 {   # 4b deadline follows the audio buffered ahead; the head chunk never waits past it
 	my $s = stream(no_backup_pl => 1); my $c = chunk($s, 105);
 	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
 	chunk($s, 103)->{chunkref} = \'x'; delete chunk($s, 103)->{retry_at};   # 103 and 104 are here
 	$s->_fetchChunk($c); fail3($s, $c);
-	t('S4b two chunks ahead (13.65 s) -> waits 11.65 s', near($c->{bk_deadline} - Time::HiRes::time(), 13.65333 - 2, 0.5) && chunk($s, 105));
-	shift @{${*$s}{_chunks}} for 1 .. 2;   # 103 and 104 played
+	t('S4b three chunks ahead (20.48 s) -> waits 18.48 s', near($c->{bk_deadline} - Time::HiRes::time(), 3 * 6.82667 - 2, 0.5) && chunk($s, 105));
+	shift @{${*$s}{_chunks}} for 1 .. 3;   # 102, 103 and 104 played
 	$c->{bk_deadline} = time - 0.1; ${*$s}{_pl_refetch} = undef; ${*$s}{_bk}{next_poll} = 9e9;
 	my $buf; $s->sysread($buf, 10);
 	t('S4b head chunk past its deadline: skipped by sysread', !chunk($s, 105) && ${*$s}{_played} == 105);
@@ -209,16 +217,18 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	t('S4b late backup answer after skip: ignored', !$c->{chunkref} && !chunk($s, 105));
 }
 {   # 4d deadline counts only audio still to come: rest of the playing chunk + chunks already fetched
-	my $s = stream(no_backup_pl => 1);
+	my $s = stream(at_head => 1);
 	my ($a, $b, $c) = map { chunk($s, $_) } 103, 104, 105;
 	$a->{chunkref} = \('x' x 1000); $a->{nextpos} = 900;   # 90% of 103 already sent to the player
 	delete $b->{chunkref}; $b->{fetching} = 1;            # 104 still on its way
 	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
 	$s->_fetchChunk($c); fail3($s, $c);
-	t('S4d deadline ignores played part and chunks not yet fetched -> minimum wait', near($c->{bk_deadline} - Time::HiRes::time(), 4, 0.5));
-	$b->{chunkref} = \'y'; delete $b->{fetching}; delete @$c{qw(backup bk_deadline)};
-	$c->{failcount} = 0; $s->_fetchChunk($c); fail3($s, $c);
-	t('S4d with 104 fetched: 0.68 s of 103 + 6.83 s of 104 - 2 s', near($c->{bk_deadline} - Time::HiRes::time(), 0.1 * 6.82667 + 6.82667 - 2, 0.5));
+	t('S4d only 0.68 s really ahead (played part and missing 104 not counted): skipped at once', !chunk($s, 105));
+	my $s2 = stream(at_head => 1); my ($a2, $c2) = map { chunk($s2, $_) } 103, 105;
+	$a2->{chunkref} = \('x' x 1000); $a2->{nextpos} = 900;
+	delete @$c2{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
+	$s2->_fetchChunk($c2); fail3($s2, $c2);
+	t('S4d with 104 fetched: 0.68 s of 103 + 6.83 s of 104 - 2 s', near($c2->{bk_deadline} - Time::HiRes::time(), 0.1 * 6.82667 + 6.82667 - 2, 0.5));
 }
 {   # 4e closing while the backup playlist request is in flight frees everything (no reference cycle)
 	my $s = stream(); my $c = chunk($s, 103); my @pending;
@@ -240,9 +250,9 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	fail3($s, $a);                                       # 103 waits for the backup playlist
 	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
 	$s->_fetchChunk($c); fail3($s, $c);                  # 105 fails too; 104 is here
-	t('S4f later missing chunk counts the earlier backup chunk (6.83 + 6.83 - 2 s)', near($c->{bk_deadline} - Time::HiRes::time(), 2 * 6.82667 - 2, 0.5));
+	t('S4f later missing chunk counts the earlier backup chunk (102 + 103 + 104 - 2 s)', near($c->{bk_deadline} - Time::HiRes::time(), 3 * 6.82667 - 2, 0.5));
 	$s->_backupFailed($a, 'test');                       # 103 given up
-	t('S4f after skipping 103 the deadline of 105 is tightened (6.83 - 2 s)', !chunk($s, 103) && near($c->{bk_deadline} - Time::HiRes::time(), 6.82667 - 2, 0.5));
+	t('S4f after skipping 103 the deadline of 105 is tightened (102 + 104 - 2 s)', !chunk($s, 103) && near($c->{bk_deadline} - Time::HiRes::time(), 2 * 6.82667 - 2, 0.5));
 }
 {   # 4g deadline passes while the last backup playlist fetch is under way: found segments are still used
 	my $s = stream(); my $c = chunk($s, 103);
@@ -255,7 +265,8 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	t('S4g attempt that starts after the deadline: skipped without fetching', !chunk($s2, 103) && !@GETS);
 }
 {   # 4h audio format of the stream unknown (nothing fetched yet) -> no splice
-	my $s = stream(normal_404 => 1); fail3($s, chunk($s, 103));
+	my $s = stream(normal_404 => 1); ${*$s}{_chunks}[0]{chunkref} = \'not audio';   # nothing to learn the format from
+	fail3($s, chunk($s, 103));
 	t('S4h stream format unknown: skipped', !chunk($s, 103));
 }
 {   # 4i backup mapping survives a restart through prefs, and is not rewritten on every play
@@ -268,12 +279,22 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	$C->setBackupUrl("hlsplays://x/live/a/pl.m3u8|", undef);
 	t('S4i removed when the master has no backup any more', !exists $Slim::Utils::Prefs::STORE{'plugin.playhls'}{backup_urls}{$p});
 }
+{   # 4j request timeouts never longer than the chunk can wait; background poll uses the normal 5 s
+	my $s = stream(); my $c = chunk($s, 103); my %to;
+	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
+		my %a = @_[0 .. $#_ - 1]; $to{$a{GET}} = $a{timeout}; $real->(@_) } };
+	fail3($s, $c);   # deadline 6.83 - 2 = 4.83 s
+	t('S4j backup playlist timeout capped by the deadline (~4.8 s)', $to{$B} && $to{$B} < 5 && $to{$B} > 4.5);
+	%to = (); ${*$s}{_bk}{next_poll} = 0; delete ${*$s}{_bk}{fetched}; ${*$s}{_pl_refetch} = undef;
+	shift @{${*$s}{_chunks}} for 1 .. 2; my $buf; $s->sysread($buf, 10);
+	t('S4j background poll timeout 5 s', ($to{$B} // 0) == 5);
+}
 {   # 4c timeline poll interval follows the backup playlist length
 	my $s = stream(backup_segments => 3); ${*$s}{_bk}{next_poll} = 0; ${*$s}{_pl_refetch} = undef;
 	my $buf; $s->sysread($buf, 10);
 	t('S4c short backup playlist (3 x 6.8 s) -> polled every ~10 s', near(${*$s}{_bk}{poll_interval}, 3 * 6.82667 / 2, 0.01));
 	my $s2 = stream(); ${*$s2}{_bk}{next_poll} = 0; ${*$s2}{_pl_refetch} = undef; $s2->sysread($buf, 10);
-	$ROUTE{$B} = [200, playlist(50, $T - 2, 300, 'b')]; delete ${*$s2}{_bk}{fetched}; $s2->_withBackupPL(0, sub {});
+	$ROUTE{$B} = [200, playlist(50, $T - 2, 300, 'b')]; delete ${*$s2}{_bk}{fetched}; $s2->_withBackupPL(0, undef, sub {});
 	t('S4c long backup playlist -> every 60 s', ${*$s2}{_bk}{poll_interval} == 60);
 }
 {   # 5 backup behind: end not covered yet, appears on a later attempt
