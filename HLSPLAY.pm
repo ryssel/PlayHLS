@@ -51,11 +51,13 @@ use constant CHUNK_MAX_RETRIES => 3;  # attempts per segment before skipping it 
 use constant CHUNK_RETRY_DELAY => 1;  # secs between segment retries
 # Live streams with a redundant (backup) variant in the master playlist: a segment that cannot be fetched
 # is rebuilt from the backup stream, aligned by EXT-X-PROGRAM-DATE-TIME and cut on AAC (ADTS) frame boundaries.
-use constant BACKUP_POLL_INTERVAL => 60; # secs between background fetches of the backup playlist (sharpens its timeline)
+use constant BACKUP_POLL_INTERVAL => 60; # max secs between background fetches of the backup playlist (sharpens its timeline);
+                                         # shorter for short playlists, so the reference segment is still there next time
 use constant BACKUP_PL_MAX_AGE    => 2;  # reuse a backup playlist fetched less than this many secs ago
-use constant BACKUP_TIMEOUT       => 10; # HTTP timeout for backup playlist and segments
-use constant BACKUP_MAX_TRIES     => 5;  # attempts to get full coverage from the backup before using what there is
-use constant BACKUP_RETRY_DELAY   => 2;  # secs between those attempts
+use constant BACKUP_TIMEOUT       => 5;  # HTTP timeout for backup playlist and segments
+use constant BACKUP_MIN_WAIT      => 4;  # a missing segment waits for the backup at least this long,
+use constant BACKUP_MAX_WAIT      => 20; # at most this long, and otherwise as long as the audio buffered ahead of it lasts (less 2 s)
+use constant BACKUP_RETRY_DELAY   => 2;  # secs between attempts while the backup does not cover the segment yet
 use constant BACKUP_CACHE_SIZE    => 6;  # backup segments kept (parsed) for reuse by neighbouring missing segments
 use constant TL_DRIFT             => 1e-4; # allowed drift of media time against PDT wall clock (100 ppm), see _tlObserve
 use constant IO_SELECT_FIXED => (Slim::Utils::Versions->compareVersions($::VERSION, '7.9.1') >= 0);
@@ -501,13 +503,18 @@ sub _parsePDT {
 #                   chunknum = media sequence + 1 + index (never zero; iHeart stations start with zero),
 #                   lenq     = rounding of the EXTINF value (half its last digit),
 #                   cum      = sum of EXTINF up to and including this segment,
-#                   pdt/pdtq = start time from EXT-X-PROGRAM-DATE-TIME and its resolution, undef without one.
+#                   pdt/pdtq = start time: the last EXT-X-PROGRAM-DATE-TIME plus the EXTINF values since, and that
+#                              tag's resolution; undef without a tag,
+#                   tag/tagq = this segment's own EXT-X-PROGRAM-DATE-TIME and its resolution, if it has one.
+#                   A tag that agrees with the running time (within its resolution) does not restart it, so on
+#                   streams with a rounded tag on every segment the start times stay evenly spaced and each tag
+#                   is one more observation for the timeline. A tag that jumps (discontinuity) restarts it.
 #
 sub _parseSegments {
 	my ($lines, $url) = @_;
 
 	my %pl = ('segments' => [], 'duration' => 0);
-	my ($chunknum, $pdt, $pdtq);
+	my ($chunknum, $pdt, $pdtq, $tag, $tagq);
 
 	while (@$lines) {
 		my $line = shift @$lines;
@@ -521,7 +528,7 @@ sub _parseSegments {
 		$pl{'endlist'} = 1 if ($line =~ /#EXT-X-ENDLIST/);
 
 		if ($line =~ /^#EXT-X-PROGRAM-DATE-TIME:\s*(\S+)/) {
-			($pdt, $pdtq) = _parsePDT($1);
+			($tag, $tagq) = _parsePDT($1);
 			next;
 		}
 
@@ -534,8 +541,11 @@ sub _parseSegments {
 
 			my $chunkurl = shift @$lines;
 			if ($chunkurl =~ /^#EXT-X-PROGRAM-DATE-TIME:\s*(\S+)/) {
-				($pdt, $pdtq) = _parsePDT($1);
+				($tag, $tagq) = _parsePDT($1);
 				$chunkurl = shift @$lines;
+			}
+			if (defined $tag && (!defined $pdt || abs($tag - $pdt) > $tagq + 0.25)) {
+				($pdt, $pdtq) = ($tag, $tagq);
 			}
 			$log->error("Unexpected HLS directive: $chunkurl") if ($chunkurl =~ /^#EXT-X-/);
 
@@ -545,8 +555,10 @@ sub _parseSegments {
 			}
 
 			push @{$pl{'segments'}}, { 'url' => $chunkurl, 'chunknum' => $chunknum, 'len' => $len,
-			                           'cum' => $pl{'duration'}, 'pdt' => $pdt, 'pdtq' => $pdtq, 'lenq' => $lenq };
+			                           'cum' => $pl{'duration'}, 'pdt' => $pdt, 'pdtq' => $pdtq, 'lenq' => $lenq,
+			                           'tag' => $tag, 'tagq' => $tagq };
 			$pdt += $len if defined $pdt;
+			undef $tag;
 			$chunknum++;
 		}
 	}
@@ -557,65 +569,71 @@ sub _parseSegments {
 #
 # Timeline of a live stream, from EXT-X-PROGRAM-DATE-TIME.
 #
-# PDT is often given in whole seconds, so one playlist only says that a segment starts somewhere in
-# [pdt, pdt + resolution). Each refetch gives such an interval for a reference segment with a different
-# rounding, so the intersection of all of them narrows down to well under the resolution within minutes.
-# The midpoint of the interval is used as the estimate. Its bias (half the interval for truncated times,
-# none for rounded ones) is the same for two streams from the same kind of encoder and cancels out when
-# one is lined up with the other.
+# PDT is often given in whole seconds, so a tag only says that its segment starts somewhere in
+# [pdt, pdt + resolution). Each tag (each refetch, and on some streams each segment) gives such an interval
+# for the reference segment with a different rounding, so their intersection narrows down to well under the
+# resolution within minutes. The midpoint of the interval is used as the estimate. Its bias (half the interval
+# for truncated times, none for rounded ones) is the same for two streams from the same kind of encoder and
+# cancels out when one is lined up with the other.
 #
-# $tl = { ref => chunknum, lo, hi, n, start => { chunknum => pdt from the latest playlist } }
+# The reference is always the newest segment, so it stays in the playlist window. Offsets between segments
+# come from EXTINF values. Within one playlist they are taken as exact: their rounding is the same at every
+# refetch, so it shifts all observations alike. An interval carried over from an earlier reference is widened
+# by the EXTINF rounding in between and by possible drift of media time against the PDT wall clock, otherwise
+# a narrow interval would soon miss the next observation and restart.
+#
+# $tl = { ref => chunknum, lo, hi, n, start => { chunknum => start time from the latest playlist } }
 #
 sub _tlObserve {
 	my ($tl, $segments) = @_;
 
-	my (%start, %res);
+	my (%start, %lenq, @tagged);
 	my $last;
+	my $acc = 0;
 	for my $seg (@$segments) {
 		next unless defined $seg->{'pdt'} && defined $seg->{'chunknum'};
 		$start{$seg->{'chunknum'}} = $seg->{'pdt'};
-		$res{$seg->{'chunknum'}}   = $seg->{'pdtq'};
+		$lenq{$seg->{'chunknum'}}  = $acc;      # EXTINF rounding accumulated before this segment
+		$acc += $seg->{'lenq'} // 0;
+		push @tagged, $seg if defined $seg->{'tag'};
 		$last = $seg;
 	}
 	return unless $last;
+	my $refnum = $last->{'chunknum'};
 
-	my $ref = $tl->{'ref'};
-	if (defined $ref && exists $start{$ref}) {
-		my $lo = $start{$ref};
-		my $hi = $lo + $res{$ref};
-		$lo = $tl->{'lo'} if $tl->{'lo'} > $lo;
-		$hi = $tl->{'hi'} if $tl->{'hi'} < $hi;
-		if ($lo < $hi) {
-			$tl->{'lo'} = $lo;
-			$tl->{'hi'} = $hi;
+	# Interval for the reference from this playlist's tags
+	my ($lo, $hi);
+	for my $seg (@tagged) {
+		my $d     = $start{$refnum} - $start{$seg->{'chunknum'}};
+		my ($l, $h) = ($seg->{'tag'} + $d, $seg->{'tag'} + $seg->{'tagq'} + $d);
+		if (defined $lo && $l < $hi && $h > $lo) {
+			$lo = $l if $l > $lo;
+			$hi = $h if $h < $hi;
+		} else {
+			($lo, $hi) = ($l, $h);   # first tag, or tags that disagree: the later one wins
+		}
+	}
+	return unless defined $lo;
+
+	# Combine with what earlier playlists said, moved to the new reference
+	my $old = $tl->{'ref'};
+	if (defined $old && exists $start{$old}) {
+		my $d     = $start{$refnum} - $start{$old};
+		my $slack = $lenq{$refnum} - $lenq{$old} + abs($d) * TL_DRIFT;
+		my ($l, $h) = ($tl->{'lo'} + $d - $slack, $tl->{'hi'} + $d + $slack);
+		if ($l < $hi && $h > $lo) {
+			$lo = $l if $l > $lo;
+			$hi = $h if $h < $hi;
 			$tl->{'n'}++;
 		} else {
-			$log->info(sprintf("Timeline jumped (PDT %.3f outside [%.3f, %.3f)) - starting again", $start{$ref}, $tl->{'lo'}, $tl->{'hi'}));
-			undef $ref;
+			$log->info(sprintf("Timeline jumped (new [%.3f, %.3f) outside [%.3f, %.3f)) - starting again", $lo, $hi, $l, $h));
+			$tl->{'n'} = 1;
 		}
 	} else {
-		undef $ref;
+		$tl->{'n'} = 1;
 	}
 
-	if (!defined $ref) {
-		$ref = $last->{'chunknum'};
-		$tl->{'lo'} = $start{$ref};
-		$tl->{'hi'} = $start{$ref} + $last->{'pdtq'};
-		$tl->{'n'}  = 1;
-	}
-
-	# Move the reference to the newest segment so it stays in the playlist window. The start of the new reference
-	# is derived from EXTINF values, which are rounded, and media time can drift against the wall clock of PDT.
-	# Widen the interval by that much, or a narrow interval would soon miss the next observation and restart.
-	my $shift = $start{$last->{'chunknum'}} - $start{$ref};
-	my $slack = abs($shift) * TL_DRIFT;
-	for my $seg (@$segments) {
-		$slack += $seg->{'lenq'} if defined $seg->{'chunknum'} && $seg->{'chunknum'} >= $ref && $seg->{'chunknum'} < $last->{'chunknum'};
-	}
-	$tl->{'lo'} += $shift - $slack;
-	$tl->{'hi'} += $shift + $slack;
-	$tl->{'ref'}   = $last->{'chunknum'};
-	$tl->{'start'} = \%start;
+	@$tl{'lo', 'hi', 'ref', 'start'} = ($lo, $hi, $refnum, \%start);
 }
 
 # Estimated start time of a segment that is in the latest playlist, undef if unknown
@@ -782,7 +800,8 @@ sub _skipChunk {
 # Start rebuilding a missing live segment from the backup stream. Returns 0 if that is not possible
 # (no backup, not ADTS in MPEG-TS, no timing), so the caller skips the segment as before.
 # Otherwise the chunk stays in the list marked 'fetching' until its audio is ready, and is skipped
-# if the backup fails too.
+# if the backup fails too. A deadline, from the audio buffered ahead of the chunk, keeps playback from
+# stalling: when it passes, whatever part the backup covers is used, or the chunk is skipped.
 #
 sub _useBackup {
 	my $self  = shift;
@@ -793,10 +812,26 @@ sub _useBackup {
 	return 0 unless ${*$self}{'_hls_transport'} eq 'MPEG2TS-ADTS';
 	return 0 unless defined $self->_chunkTime($chunk);
 
-	$chunk->{'backup'}   = 1;
-	$chunk->{'bk_tries'} = 0;
+	my $ahead = 0;
+	for my $c (@{${*$self}{'_chunks'}}) {
+		last if $c == $chunk;
+		$ahead += $c->{'len'};
+	}
+	my $wait = $ahead - 2;
+	$wait = BACKUP_MIN_WAIT if $wait < BACKUP_MIN_WAIT;
+	$wait = BACKUP_MAX_WAIT if $wait > BACKUP_MAX_WAIT;
+
+	$chunk->{'backup'}      = 1;
+	$chunk->{'bk_tries'}    = 0;
+	$chunk->{'bk_deadline'} = Time::HiRes::time() + $wait;
 	$self->_backupAttempt($chunk);
 	return 1;
+}
+
+# Still waiting for the backup (not skipped or filled meanwhile)
+sub _backupPending {
+	my ($self, $chunk) = @_;
+	return !${*$self}{'_close'} && !$chunk->{'chunkref'} && grep { $_ == $chunk } @{${*$self}{'_chunks'}};
 }
 
 # Start time of a chunk on this stream's timeline: from the latest playlist if it is still there
@@ -817,7 +852,9 @@ sub _backupAttempt {
 
 	$self->_withBackupPL(BACKUP_PL_MAX_AGE, sub {
 		my $ok = shift;
-		return if ${*$self}{'_close'};
+		return unless $self->_backupPending($chunk);
+		my $now = Time::HiRes::time();
+		my $canRetry = $now + BACKUP_RETRY_DELAY < $chunk->{'bk_deadline'};
 
 		my $t   = $self->_chunkTime($chunk);
 		my $len = $chunk->{'len'};
@@ -831,16 +868,21 @@ sub _backupAttempt {
 			}
 		}
 
-		# The backup may be a little behind - wait for the segment that covers the end
-		if ((!@parts || $coverEnd < $t + $len - 0.05) && $tries < BACKUP_MAX_TRIES) {
-			$log->info("Backup for [$chunk->{chunknum}]: " . ($ok ? scalar(@parts) . " segment(s), not covered to the end yet" : "no playlist") . " - attempt $tries/" . BACKUP_MAX_TRIES);
+		# The backup may be a little behind - wait for the segment that covers the end, while there is time
+		if ((!@parts || $coverEnd < $t + $len - 0.05) && $canRetry) {
+			$log->info("Backup for [$chunk->{chunknum}]: " . ($ok ? scalar(@parts) . " segment(s), not covered to the end yet" : "no playlist")
+				. sprintf(" - attempt %d, %.1f s left", $tries, $chunk->{'bk_deadline'} - $now));
 			delete $chunk->{'fetching'};
-			$chunk->{'retry_at'} = Time::HiRes::time() + BACKUP_RETRY_DELAY;
+			$chunk->{'retry_at'} = $now + BACKUP_RETRY_DELAY;
 			return;
 		}
 
 		if (!@parts) {
 			$self->_backupFailed($chunk, $ok ? 'no matching segment in backup playlist' : 'backup playlist could not be fetched');
+			return;
+		}
+		if ($now >= $chunk->{'bk_deadline'}) {
+			$self->_backupFailed($chunk, 'no time left to fetch backup segments');
 			return;
 		}
 
@@ -854,7 +896,7 @@ sub _fetchBackupSegments {
 
 	my $pending = scalar @$parts;
 	my $done = sub {
-		return if --$pending > 0 || ${*$self}{'_close'};
+		return if --$pending > 0 || !$self->_backupPending($chunk);
 		$self->_assembleBackup($chunk, [ grep { $_->{'adts'} } @$parts ], $t);
 	};
 
@@ -912,6 +954,7 @@ sub _assembleBackup {
 
 sub _backupFailed {
 	my ($self, $chunk, $why) = @_;
+	return unless $self->_backupPending($chunk);
 	$log->error("Skipping segment [$chunk->{chunknum}] - backup stream failed: $why");
 	delete $chunk->{'fetching'};
 	$self->_skipChunk($chunk);
@@ -947,6 +990,11 @@ sub _withBackupPL {
 				_tlObserve($bk->{'tl'}, $pl->{'segments'});
 				$bk->{'segs'}    = $pl->{'segments'};
 				$bk->{'fetched'} = Time::HiRes::time();
+				# poll well within the playlist window, so the timeline's reference segment is still listed
+				my $poll = $pl->{'duration'} / 2;
+				$poll = BACKUP_POLL_INTERVAL if $poll > BACKUP_POLL_INTERVAL;
+				$poll = 4 if $poll < 4;
+				$bk->{'poll_interval'} = $poll;
 				$ok = 1;
 				$log->is_debug && $log->debug(sprintf("Backup playlist: %d segments, timeline +/- %.3f s (%d observations), stream +/- %.3f s",
 					scalar @{$pl->{'segments'}}, _tlError($bk->{'tl'}) // -1, $bk->{'tl'}{'n'} // 0, _tlError(${*$self}{'_tl'}) // -1));
@@ -1054,6 +1102,12 @@ sub sysread {
 	my $hls_mpeg2_audio_type = ${*$self}{'_hls_mpeg2_audio_type'} ;
 	my $hls_mpeg2_metadata_pid =${*$self}{'_hls_mpeg2_metadata_pid'}  ; 
 	
+	# Never wait for the backup beyond the deadline when the player needs this chunk now
+	if (scalar @$chunks && $chunks->[0]->{'backup'} && !$chunks->[0]->{'chunkref'}
+		&& Time::HiRes::time() > $chunks->[0]->{'bk_deadline'}) {
+		$self->_backupFailed($chunks->[0], 'deadline passed');
+	}
+
 	if (scalar @$chunks) {
 		$chunkref = $chunks->[0]->{'chunkref'};
 	} elsif (${*$self}{'_pl_noupdate'}) {
@@ -1201,7 +1255,7 @@ sub sysread {
 	# keep the backup stream's timeline up to date, so it is precise when it is needed
 	if ((my $bk = ${*$self}{'_bk'}) && !${*$self}{'_pl_noupdate'}) {
 		if (Time::HiRes::time() >= $bk->{'next_poll'}) {
-			$bk->{'next_poll'} = Time::HiRes::time() + BACKUP_POLL_INTERVAL;
+			$bk->{'next_poll'} = Time::HiRes::time() + ($bk->{'poll_interval'} || BACKUP_POLL_INTERVAL);
 			$self->_withBackupPL(0, sub {});
 		}
 	}

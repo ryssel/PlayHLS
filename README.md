@@ -49,18 +49,23 @@ encoder and CDN path (HLS spec, section 6.2.3). 2.13.0 uses it to fill the gap:
 1. When PlayHLS parses the master playlist, it remembers the backup entry for the stream it plays.
 2. While playing, it keeps a timeline for both streams from `#EXT-X-PROGRAM-DATE-TIME`. DR gives these times in
    whole seconds. Each playlist refetch rounds a different segment start, so intersecting the intervals narrows
-   both timelines to a few hundredths of a second within minutes. The backup playlist is fetched once a minute
-   for this (`BACKUP_POLL_INTERVAL`).
+   both timelines to about a tenth of a second within minutes. Streams with a tag on every segment give one such
+   interval per segment. The backup playlist is fetched once a minute for this (`BACKUP_POLL_INTERVAL`), or every
+   half playlist length if that is shorter.
 3. When a live segment still fails after its retries, PlayHLS fetches the backup playlist and the one or two backup
    segments that cover the same time. It cuts their AAC (ADTS) frames to exactly that interval and plays the
    result in place of the missing segment.
 4. If that is not possible, the segment is skipped as in 2.12.1. This happens with no backup in the master,
    with transports other than AAC in MPEG-TS, without `PROGRAM-DATE-TIME`, when the backup also fails, or when the
-   audio format differs. If the backup is a little behind, PlayHLS tries up to 5 times, 2 s apart.
+   audio format differs. If the backup is a little behind, PlayHLS tries again every 2 s.
+5. Playback never waits long for the backup. Each missing segment gets a deadline from the audio buffered ahead
+   of it, between 4 and 20 s (`BACKUP_MIN_WAIT`, `BACKUP_MAX_WAIT`). When the deadline passes, PlayHLS uses the part
+   the backup covers, or skips the segment.
 
 The segment numbers on the two streams differ, and their segment boundaries do not line up (on DR they are about
-2.5 s apart). That is why the matching uses time and not sequence numbers. On live DR P4 data, a segment rebuilt this way
-correlates at 0.99 with the original and is within a few tens of milliseconds of it. The log shows
+2.5 s apart). That is why the matching uses time and not sequence numbers. On live data from 17 DR channels, a segment rebuilt
+this way correlates at 0.98-1.00 with the original. After 4 minutes of playing it is within 0.03-0.18 s of the original,
+and after 10 minutes the P4 test was within 0.02 s. The log shows
 `Using backup stream for segment [N] (offset ... s, timing +/- ... s)` at warn level, and an error only when a
 segment is really skipped.
 
@@ -94,7 +99,7 @@ perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
 These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
-retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (38 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (49 tests) covers the
 timeline, the ADTS cutting, the backup path with its fallbacks, and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.
 

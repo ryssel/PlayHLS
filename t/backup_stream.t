@@ -66,14 +66,16 @@ sub playlist { my ($seq, $pdt, $n, $prefix) = @_;
 		my @segs = map { my $n = $k + $_; { chunknum => $n + 1, pdt => undef, pdtq => 1, len => $SEG, lenq => 5e-6 } } 0 .. 9;
 		my $first = $T0 + $k * $SEG; my $pdt = int($first);   # truncated PDT of first segment
 		$segs[$_]{pdt} = $pdt + $_ * $SEG for 0 .. 9;
+		@{$segs[0]}{'tag', 'tagq'} = ($pdt, 1);
 		$C->can('_tlObserve')->($tl, \@segs);
 	}
 	my $err = $C->can('_tlError')->($tl); my $est = $C->can('_tlTime')->($tl, 45);
 	t(sprintf('timeline narrows (+/- %.3f)', $err), $err < 0.1);
 	t('timeline contains truth (bias = half interval at most)', $est - $err - 1e-9 <= $T0 + 44 * $SEG + 0.5 && $T0 + 44 * $SEG <= $est + $err);
 	my @segs = map { { chunknum => 50 + $_, pdt => 1797500000 + $_ * $SEG, pdtq => 1, lenq => 5e-6 } } 0 .. 3;
+	@{$segs[0]}{'tag', 'tagq'} = (1797500000, 1);
 	$C->can('_tlObserve')->($tl, \@segs);
-	t('timeline: unknown reference restarts', $tl->{n} == 1 && near($C->can('_tlError')->($tl), 0.5));
+	t('timeline: unknown reference restarts', $tl->{n} == 1 && near($C->can('_tlError')->($tl), 0.5, 1e-3));
 }
 for my $v ([6.82667, 5e-6], [6.827, 5e-4]) {   # rounded EXTINF vs 6.826666.. real: a long run must not drift out of its own interval and restart
 	my ($extinf, $lenq) = @$v;
@@ -81,6 +83,7 @@ for my $v ([6.82667, 5e-6], [6.827, 5e-4]) {   # rounded EXTINF vs 6.826666.. re
 	for my $k (0 .. 600) {   # ~68 min at one observation per segment
 		my $first = $T0 + $k * $SEG; my $pdt = int($first);
 		my @segs = map { { chunknum => $k + $_ + 1, pdt => $pdt + $_ * $extinf, pdtq => 1, lenq => $lenq } } 0 .. 299;
+		@{$segs[0]}{'tag', 'tagq'} = ($pdt, 1);
 		$C->can('_tlObserve')->($tl, \@segs);
 		$resets++ if $tl->{n} <= $n; $n = $tl->{n};
 		my $truth = $T0 + ($k + 299) * $SEG; my $est = $C->can('_tlTime')->($tl, $k + 300); my $err = $C->can('_tlError')->($tl);
@@ -89,6 +92,35 @@ for my $v ([6.82667, 5e-6], [6.827, 5e-4]) {   # rounded EXTINF vs 6.826666.. re
 	}
 	t("timeline with EXTINF $extinf: no restart in 600 observations ($resets)", $resets == 0);
 	t(sprintf("timeline with EXTINF $extinf: stays narrow and right (+/- %.3f, %d misses)", $C->can('_tlError')->($tl), $bad), $bad == 0);
+}
+for my $v ([6.4, 'floor'], [4.0, 'floor'], [6.4, 'round']) {   # a rounded PDT tag on every segment (e.g. 6.4 s or 4 s segments)
+	my ($len, $how) = @$v;
+	my $tl = {}; my $T0 = 1797409800.37; my ($resets, $n, $bad) = (0, 0, 0);
+	for my $k (0 .. 200) {
+		my $txt = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:" . (1000 + $k) . "\n";
+		for my $i (0 .. 5) {
+			my $t = $T0 + ($k + $i) * $len; my $r = $how eq 'floor' ? int($t) : int($t + 0.5);
+			$txt .= "#EXT-X-PROGRAM-DATE-TIME:" . POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $r) . "\n#EXTINF:" . sprintf('%.3f', $len) . ",\ns" . ($k + $i) . ".ts\n";
+		}
+		my @lines = split /\n/, $txt; shift @lines;
+		my $pl = $C->can('_parseSegments')->(\@lines, 'http://h/pl.m3u8');
+		$C->can('_tlObserve')->($tl, $pl->{segments});
+		$resets++ if $tl->{n} <= $n; $n = $tl->{n};
+		my $num = 1000 + $k + 3; my $truth = $T0 + ($k + 2) * $len;   # chunknum = seq + 1 + index
+		my $est = $C->can('_tlTime')->($tl, $num); my $err = $C->can('_tlError')->($tl);
+		my $bias = $how eq 'round' ? 0.5 : 0;   # [tag, tag+1) assumed; rounded tags shift the estimate by 0.5 s (same on both streams)
+		$bad++ if $k > 5 && abs($est - $bias - $truth) > $err + 1e-6;   # truth inside the stated uncertainty
+		$bad++ if $k > 5 && $len == 6.4 && $err > 0.11;                 # varied rounding narrows it (6.4 s repeats every 5: limit +/- 0.1)
+	}
+	my $spacing = do { my @l = split /\n/, "#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-PROGRAM-DATE-TIME:2026-12-16T08:30:00Z\n#EXTINF:6.400,\na\n#EXT-X-PROGRAM-DATE-TIME:2026-12-16T08:30:06Z\n#EXTINF:6.400,\nb\n";
+		my $s = $C->can('_parseSegments')->(\@l, 'http://h/')->{segments}; $s->[1]{pdt} - $s->[0]{pdt} };
+	t("PDT on every $len s segment ($how): no restarts ($resets), truth within +/- err, narrow ($bad bad)", $resets == 0 && $bad == 0);
+	t("PDT on every segment: starts stay evenly spaced (6.4, not 6)", near($spacing, 6.4)) if $len == 6.4 && $how eq 'floor';
+}
+{
+	my @l = split /\n/, "#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-PROGRAM-DATE-TIME:2026-12-16T08:30:00Z\n#EXTINF:6,\na\n#EXT-X-PROGRAM-DATE-TIME:2026-12-16T09:00:00Z\n#EXTINF:6,\nb\n";
+	my $s = $C->can('_parseSegments')->(\@l, 'http://h/')->{segments};
+	t('PDT jump (discontinuity) restarts the running time', near($s->[1]{pdt} - $s->[0]{pdt}, 1800));
 }
 {
 	my $d = adts('a') . adts('bb'); my $i = $C->can('_adtsFrames')->(\$d);
@@ -144,6 +176,7 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 {   # 2 neighbouring missing chunk reuses cached backup segment
 	my $s = stream(); fail3($s, chunk($s, 103));
 	$ROUTE{"https://cdn/live/s/n-103.ts"} = [404, '']; my $c = chunk($s, 104); @GETS = ();
+	delete @$c{qw(chunkref failcount)};   # fetched fine at start; now pretend it fails
 	$s->_fetchChunk($c); fail3($s, $c);
 	my @l = labels(${$c->{chunkref} // \''});
 	t('S2 second chunk continues seamlessly', @l == 320 && $l[0] eq 'B54:94');
@@ -153,11 +186,33 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	my $s = stream(no_backup => 1); fail3($s, chunk($s, 103));
 	t('S3 no backup: skipped', !chunk($s, 103) && ${*$s}{_played} == 103 && !${*$s}{_close});
 }
-{   # 4 backup playlist unavailable -> retries, then skip
+{   # 4 backup playlist unavailable -> retries until the deadline, then skip
 	my $s = stream(no_backup_pl => 1); my $c = chunk($s, 103); fail3($s, $c);
 	t('S4 backup PL 404: waits for retry', chunk($s, 103) && $c->{retry_at} && !$c->{fetching});
-	for (2 .. 5) { delete $c->{retry_at}; delete ${*$s}{_bk}{fetched}; $s->_backupAttempt($c) }
-	t('S4 skipped after ' . 5 . ' attempts', !chunk($s, 103) && !${*$s}{_close});
+	t('S4 deadline = audio ahead (none: first chunk) -> minimum wait', near($c->{bk_deadline} - Time::HiRes::time(), 4, 0.5));
+	$c->{bk_deadline} = time + 1; delete $c->{retry_at}; $s->_backupAttempt($c);   # no time for another retry
+	t('S4 skipped when no time is left', !chunk($s, 103) && !${*$s}{_close});
+}
+{   # 4b deadline follows the audio buffered ahead; the head chunk never waits past it
+	my $s = stream(no_backup_pl => 1); my $c = chunk($s, 105);
+	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
+	$s->_fetchChunk($c); fail3($s, $c);
+	t('S4b two chunks ahead (13.65 s) -> waits 11.65 s', near($c->{bk_deadline} - Time::HiRes::time(), 13.65333 - 2, 0.5) && chunk($s, 105));
+	shift @{${*$s}{_chunks}} for 1 .. 2;   # 103 and 104 played
+	$c->{bk_deadline} = time - 0.1; ${*$s}{_pl_refetch} = undef; ${*$s}{_bk}{next_poll} = 9e9;
+	my $buf; $s->sysread($buf, 10);
+	t('S4b head chunk past its deadline: skipped by sysread', !chunk($s, 105) && ${*$s}{_played} == 105);
+	# a late answer for a skipped chunk does nothing
+	$ROUTE{$B} = [200, playlist(50, $T - 2, 6, 'b')]; delete ${*$s}{_bk}{fetched}; $s->_backupAttempt($c);
+	t('S4b late backup answer after skip: ignored', !$c->{chunkref} && !chunk($s, 105));
+}
+{   # 4c timeline poll interval follows the backup playlist length
+	my $s = stream(backup_segments => 3); ${*$s}{_bk}{next_poll} = 0; ${*$s}{_pl_refetch} = undef;
+	my $buf; $s->sysread($buf, 10);
+	t('S4c short backup playlist (3 x 6.8 s) -> polled every ~10 s', near(${*$s}{_bk}{poll_interval}, 3 * 6.82667 / 2, 0.01));
+	my $s2 = stream(); ${*$s2}{_bk}{next_poll} = 0; ${*$s2}{_pl_refetch} = undef; $s2->sysread($buf, 10);
+	$ROUTE{$B} = [200, playlist(50, $T - 2, 300, 'b')]; delete ${*$s2}{_bk}{fetched}; $s2->_withBackupPL(0, sub {});
+	t('S4c long backup playlist -> every 60 s', ${*$s2}{_bk}{poll_interval} == 60);
 }
 {   # 5 backup behind: end not covered yet, appears on a later attempt
 	my $s = stream(backup_segments => 3); my $c = chunk($s, 103); fail3($s, $c);   # backup has 51..53 only
