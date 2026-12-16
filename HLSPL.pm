@@ -138,7 +138,7 @@ sub read {
 			$hlsUrl =~ s/^https/hlsplays/;
 			$hlsUrl =~ s/^http/hlsplay/;
 			$hlsUrl =~ s/$/\|/;			
-			push @playlist , { 'entry' => $lineno, 'url' => $hlsUrl, 'bitrate' => $bitrate , 'codec' => $codec };
+			push @playlist , { 'entry' => $lineno, 'url' => $hlsUrl, 'bitrate' => $bitrate , 'codec' => $codec , 'codecs' => $attribs->{'CODECS'} };
 		}	
 		$line = shift @lines;
 		$lineno++;
@@ -150,6 +150,16 @@ sub read {
     
 		my $top_url     = $sortedplaylist[0]{'url'};
 		my $top_bitrate = $sortedplaylist[0]{'bitrate'};
+#
+#  Redundant stream (HLS spec 6.2.3): another entry with the same BANDWIDTH and CODECS is a backup of the same content.
+#  HLSPLAY uses it to fill in segments missing from the chosen stream.
+#
+		my ($backup) = grep { $_->{'url'} ne $top_url
+		                      && $_->{'bitrate'} == $top_bitrate
+		                      && ($_->{'codecs'} // '') eq ($sortedplaylist[0]{'codecs'} // '') } @sortedplaylist;
+		$log->info("Backup stream for $top_url: " . ($backup ? $backup->{'url'} : 'none'));
+		Plugins::PlayHLS::HLSPLAY->setBackupUrl($top_url, $backup ? $backup->{'url'} : undef)
+			if Plugins::PlayHLS::HLSPLAY->can('setBackupUrl');
 #
 #  Need to check this - not sure why content type of aacx is used. ?? Forgotten 
 #	

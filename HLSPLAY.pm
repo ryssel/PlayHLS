@@ -35,6 +35,7 @@ use Plugins::PlayHLS::m3u8Utils;
 
 use URI;
 use URI::Split;
+use Time::Local ();
 
 use Data::Dumper;
 
@@ -48,9 +49,42 @@ use constant PL_MAX_RETRIES    => 10; # consecutive failed playlist fetches befo
 use constant PL_RETRY_DELAY    => 3;  # secs between playlist retries
 use constant CHUNK_MAX_RETRIES => 3;  # attempts per segment before skipping it (live) or aborting (VOD)
 use constant CHUNK_RETRY_DELAY => 1;  # secs between segment retries
+# Live streams with a redundant (backup) variant in the master playlist: a segment that cannot be fetched
+# is rebuilt from the backup stream, aligned by EXT-X-PROGRAM-DATE-TIME and cut on AAC (ADTS) frame boundaries.
+use constant BACKUP_POLL_INTERVAL => 60; # secs between background fetches of the backup playlist (sharpens its timeline)
+use constant BACKUP_PL_MAX_AGE    => 2;  # reuse a backup playlist fetched less than this many secs ago
+use constant BACKUP_TIMEOUT       => 10; # HTTP timeout for backup playlist and segments
+use constant BACKUP_MAX_TRIES     => 5;  # attempts to get full coverage from the backup before using what there is
+use constant BACKUP_RETRY_DELAY   => 2;  # secs between those attempts
+use constant BACKUP_CACHE_SIZE    => 6;  # backup segments kept (parsed) for reuse by neighbouring missing segments
 use constant IO_SELECT_FIXED => (Slim::Utils::Versions->compareVersions($::VERSION, '7.9.1') >= 0);
 
 my $log = logger('plugin.playhls');
+
+# Backup media playlist URL per primary media playlist URL, filled in by HLSPL when it parses a master playlist.
+my %backupFor;
+
+sub _plainUrl {
+	my $url = shift;
+	$url =~ s/^hlsplays/https/;
+	$url =~ s/^hlsplay/http/;
+	$url =~ s/\|$//;
+	return $url;
+}
+
+sub setBackupUrl {
+	my ($class, $primary, $backup) = @_;
+	if (defined $backup) {
+		$backupFor{_plainUrl($primary)} = _plainUrl($backup);
+	} else {
+		delete $backupFor{_plainUrl($primary)};
+	}
+}
+
+sub backupUrlFor {
+	my ($class, $primary) = @_;
+	return $backupFor{_plainUrl($primary)};
+}
 
 Slim::Player::ProtocolHandlers->registerHandler('hlsplay', __PACKAGE__);
 Slim::Player::ProtocolHandlers->registerHandler('hlsplays', __PACKAGE__);
@@ -164,7 +198,21 @@ sub new {
 	${*$self}{'_hls_mpeg2_metadata_pid'}  = $hls_details->{'mpeg2_metadata_pid'};
 	
 	${*$self}{'_media_sequence_no'} = 0;
-	
+	${*$self}{'_tl'} = {};   # timeline of this stream, see _tlObserve
+
+	if (my $backup = $backupFor{$url}) {
+		$log->info("Backup stream available: $backup");
+		${*$self}{'_bk'} = {
+			'url'       => $backup,
+			'tl'        => {},
+			'segs'      => [],
+			'cache'     => {},
+			'cacheq'    => [],
+			'waiters'   => [],
+			'next_poll' => Time::HiRes::time() + 5,
+		};
+	}
+
 	$song->pluginData('hls_content'  , $hls_details->{'content'});
 	$song->pluginData('hls_transport', $hls_details->{'transport'});
 
@@ -323,59 +371,41 @@ sub _parsePL {
 		return;
 	}
 
-	my $duration = 0;
 	my $lastint;
-	my $chunknum;
 	my @chunks = ();
-	
+
 	my $notendlist = 1;
 
 #	$log->debug('Number of lines '. $#lines . "\n". Dumper(\@lines));
 
-	while ($#lines >= 0) {
-		
-		my $line = shift @lines;
-		if ($line =~ /#EXT-X-MEDIA-SEQUENCE:(\d+)/) {
-			$log->is_info && $log->info("#EXT-X-MEDIA-SEQUENCE: $1");
-			
-			$log->error(" Broken media sequence - Number found $1   Previous: ". ${*$self}{'_media_sequence_no'} . "  Source: $line") if ($1 < ${*$self}{'_media_sequence_no'});
-			${*$self}{'_media_sequence_no'} = $1;
-			$chunknum = $1 + 1;   # Add one to MEDIA-SEQUENCE to ensure it is never zero (iHeart stations start with zero) - this causes problems with "false false"
-			next;
+	my $pl = _parseSegments(\@lines, $url);
+
+	if (defined(my $seq = $pl->{'media_sequence'})) {
+		$log->is_info && $log->info("#EXT-X-MEDIA-SEQUENCE: $seq");
+		$log->error(" Broken media sequence - Number found $seq   Previous: ". ${*$self}{'_media_sequence_no'}) if ($seq < ${*$self}{'_media_sequence_no'});
+		${*$self}{'_media_sequence_no'} = $seq;
+	}
+
+	if ($pl->{'endlist'}) {
+		$is_debug && $log->debug("#EXT-X-ENDLIST");
+		${*$self}{'_pl_noupdate'} = 1;
+		$notendlist = 0;
+	}
+
+	my $duration = $pl->{'duration'};
+	my $chunknum = $pl->{'next_chunknum'};
+
+	for my $seg (@{$pl->{'segments'}}) {
+		$lastint = $seg->{'len'};
+		if ($seg->{'chunknum'} > ${*$self}{'_played'} && (!$start || !defined($seg->{'cum'}) || $seg->{'cum'} > $start)) {
+			push @chunks, { url => $seg->{'url'}, chunknum => $seg->{'chunknum'}, len => $seg->{'len'} };
 		}
+	}
 
-		if ($line =~ /#EXT-X-ENDLIST/) {
-			$is_debug && $log->debug("#EXT-X-ENDLIST");
-			${*$self}{'_pl_noupdate'} = 1;
-			$notendlist = 0;
-		}
-
-		if ($line =~ /#EXTINF:(.*),/) {
-			$duration += $1;
-			$lastint  =  $1;
-
-			$lastint = REFETCH_INTERVAL unless defined($lastint); # set default value if chunk length not given
-			my $song = ${*$self}{'song'};
-
-			my $chunkurl = shift @lines;
-            
-            if ($chunkurl =~ /^#EXT-X-PROGRAM-DATE-TIME:/) {
-                $chunkurl = shift @lines ;
-            }
-            $log->error("Unexpected HLS directive: $chunkurl") if ($chunkurl =~ /^#EXT-X-/) ;
-
-			if ($chunkurl !~ /^http:|https:/)  {
-				# relative url
-				$is_debug && $log->debug("relative url: $chunkurl");
-				$chunkurl = URI->new_abs($chunkurl,$url)->canonical->as_string;
-				$is_debug && $log->debug("converted to: $chunkurl");
-			}
-
-			if ($chunknum > ${*$self}{'_played'} && (!$start || !defined($duration) || $duration > $start)) {
-				push @chunks, { url => $chunkurl, chunknum => $chunknum, len => $lastint };
-			} 
-			$chunknum++;
-		}
+	# Live stream: keep the timeline used to line up a backup stream with this one
+	if ($notendlist) {
+		_tlObserve(${*$self}{'_tl'}, $pl->{'segments'});
+		$_->{'t'} = _tlTime(${*$self}{'_tl'}, $_->{'chunknum'}) for @chunks;
 	}
 
 # On first Playlist (i.e. _played = 0 ) and not a live stream (i.e. no ENDLIST tag) - as per IETF Spec. shorten to last 3 segments in playlist if more than 3 segments in the playlist
@@ -438,6 +468,227 @@ sub _parsePL {
 	
 }
 #
+# Parse an EXT-X-PROGRAM-DATE-TIME value (ISO 8601). Returns (epoch secs, resolution in secs) or an empty list.
+# The resolution is 1 for whole seconds, 0.001 for milliseconds etc.
+#
+sub _parsePDT {
+	my $s = shift;
+	my ($y, $mo, $d, $h, $mi, $sec, $frac, $tz) =
+		$s =~ /^(\d{4})-(\d\d)-(\d\d)[Tt ](\d\d):(\d\d):(\d\d)([.,]\d+)?(Z|z|[+-]\d\d(?::?\d\d)?)?$/ or return;
+	my $t = eval { Time::Local::timegm($sec, $mi, $h, $d, $mo - 1, $y) };
+	return unless defined $t;
+	my $q = 1;
+	if (defined $frac) {
+		$frac =~ s/,/./;
+		$t += $frac;
+		$q  = 10 ** -(length($frac) - 1);
+	}
+	if (defined $tz && $tz =~ /^([+-])(\d\d):?(\d\d)?$/) {
+		my $offset = $2 * 3600 + ($3 || 0) * 60;
+		$t -= ($1 eq '+') ? $offset : -$offset;
+	}
+	return ($t, $q);
+}
+
+#
+# Parse the lines of a media playlist (after #EXTM3U). Returns a hash:
+#   media_sequence  EXT-X-MEDIA-SEQUENCE, undef if absent
+#   endlist         1 if EXT-X-ENDLIST is present
+#   duration        sum of all EXTINF
+#   next_chunknum   chunknum after the last segment
+#   segments        [ { url, chunknum, len, cum, pdt, pdtq } ] in playlist order, where
+#                   chunknum = media sequence + 1 + index (never zero; iHeart stations start with zero),
+#                   cum      = sum of EXTINF up to and including this segment,
+#                   pdt/pdtq = start time from EXT-X-PROGRAM-DATE-TIME and its resolution, undef without one.
+#
+sub _parseSegments {
+	my ($lines, $url) = @_;
+
+	my %pl = ('segments' => [], 'duration' => 0);
+	my ($chunknum, $pdt, $pdtq);
+
+	while (@$lines) {
+		my $line = shift @$lines;
+
+		if ($line =~ /#EXT-X-MEDIA-SEQUENCE:(\d+)/) {
+			$pl{'media_sequence'} = $1;
+			$chunknum = $1 + 1;
+			next;
+		}
+
+		$pl{'endlist'} = 1 if ($line =~ /#EXT-X-ENDLIST/);
+
+		if ($line =~ /^#EXT-X-PROGRAM-DATE-TIME:\s*(\S+)/) {
+			($pdt, $pdtq) = _parsePDT($1);
+			next;
+		}
+
+		if ($line =~ /#EXTINF:(.*),/) {
+			my $len = $1;
+			$len = REFETCH_INTERVAL unless defined($len); # set default value if chunk length not given
+			$pl{'duration'} += $len;
+
+			my $chunkurl = shift @$lines;
+			if ($chunkurl =~ /^#EXT-X-PROGRAM-DATE-TIME:\s*(\S+)/) {
+				($pdt, $pdtq) = _parsePDT($1);
+				$chunkurl = shift @$lines;
+			}
+			$log->error("Unexpected HLS directive: $chunkurl") if ($chunkurl =~ /^#EXT-X-/);
+
+			if ($chunkurl !~ /^http:|https:/) {
+				# relative url
+				$chunkurl = URI->new_abs($chunkurl, $url)->canonical->as_string;
+			}
+
+			push @{$pl{'segments'}}, { 'url' => $chunkurl, 'chunknum' => $chunknum, 'len' => $len,
+			                           'cum' => $pl{'duration'}, 'pdt' => $pdt, 'pdtq' => $pdtq };
+			$pdt += $len if defined $pdt;
+			$chunknum++;
+		}
+	}
+	$pl{'next_chunknum'} = $chunknum;
+	return \%pl;
+}
+
+#
+# Timeline of a live stream, from EXT-X-PROGRAM-DATE-TIME.
+#
+# PDT is often given in whole seconds, so one playlist only says that a segment starts somewhere in
+# [pdt, pdt + resolution). Each refetch gives such an interval for a reference segment with a different
+# rounding, so the intersection of all of them narrows down to well under the resolution within minutes.
+# The midpoint of the interval is used as the estimate. Its bias (half the interval for truncated times,
+# none for rounded ones) is the same for two streams from the same kind of encoder and cancels out when
+# one is lined up with the other.
+#
+# $tl = { ref => chunknum, lo, hi, n, start => { chunknum => pdt from the latest playlist } }
+#
+sub _tlObserve {
+	my ($tl, $segments) = @_;
+
+	my (%start, %res);
+	my $last;
+	for my $seg (@$segments) {
+		next unless defined $seg->{'pdt'} && defined $seg->{'chunknum'};
+		$start{$seg->{'chunknum'}} = $seg->{'pdt'};
+		$res{$seg->{'chunknum'}}   = $seg->{'pdtq'};
+		$last = $seg;
+	}
+	return unless $last;
+
+	my $ref = $tl->{'ref'};
+	if (defined $ref && exists $start{$ref}) {
+		my $lo = $start{$ref};
+		my $hi = $lo + $res{$ref};
+		$lo = $tl->{'lo'} if $tl->{'lo'} > $lo;
+		$hi = $tl->{'hi'} if $tl->{'hi'} < $hi;
+		if ($lo < $hi) {
+			$tl->{'lo'} = $lo;
+			$tl->{'hi'} = $hi;
+			$tl->{'n'}++;
+		} else {
+			$log->info(sprintf("Timeline jumped (PDT %.3f outside [%.3f, %.3f)) - starting again", $start{$ref}, $tl->{'lo'}, $tl->{'hi'}));
+			undef $ref;
+		}
+	} else {
+		undef $ref;
+	}
+
+	if (!defined $ref) {
+		$ref = $last->{'chunknum'};
+		$tl->{'lo'} = $start{$ref};
+		$tl->{'hi'} = $start{$ref} + $last->{'pdtq'};
+		$tl->{'n'}  = 1;
+	}
+
+	# Move the reference to the newest segment so it stays in the playlist window
+	my $shift = $start{$last->{'chunknum'}} - $start{$ref};
+	$tl->{'lo'} += $shift;
+	$tl->{'hi'} += $shift;
+	$tl->{'ref'}   = $last->{'chunknum'};
+	$tl->{'start'} = \%start;
+}
+
+# Estimated start time of a segment that is in the latest playlist, undef if unknown
+sub _tlTime {
+	my ($tl, $chunknum) = @_;
+	return unless defined $tl->{'ref'} && defined $chunknum && exists $tl->{'start'}{$chunknum};
+	return ($tl->{'lo'} + $tl->{'hi'}) / 2 + $tl->{'start'}{$chunknum} - $tl->{'start'}{$tl->{'ref'}};
+}
+
+# Uncertainty (+/- secs) of a timeline
+sub _tlError {
+	my $tl = shift;
+	return defined $tl->{'ref'} ? ($tl->{'hi'} - $tl->{'lo'}) / 2 : undef;
+}
+
+#
+# ADTS (AAC) frames. Returns undef unless the data is a clean run of ADTS frames, otherwise
+# { key => "profile/sampling index/channels", rate => Hz, frames => [ [pos, len, samples], ... ] }
+#
+my @adtsRates = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350);
+
+sub _adtsFrames {
+	my $dataref = shift;
+	return unless $dataref && defined $$dataref;
+
+	my $size = length($$dataref);
+	my $pos  = 0;
+	my ($key, $rate, @frames);
+
+	while ($pos + 7 <= $size) {
+		my ($b0, $b1, $b2, $b3, $b4, $b5, $b6) = unpack('C7', substr($$dataref, $pos, 7));
+		return unless $b0 == 0xFF && ($b1 & 0xF6) == 0xF0;   # syncword, layer 0
+
+		my $len = (($b3 & 0x03) << 11) | ($b4 << 3) | (($b5 & 0xE0) >> 5);
+		return unless $len >= 7 && $pos + $len <= $size;
+
+		my $srIndex = ($b2 >> 2) & 0x0F;
+		return unless $srIndex < @adtsRates;
+		my $thiskey = join('/', $b2 >> 6, $srIndex, (($b2 & 0x01) << 2) | ($b3 >> 6));
+		$key  //= $thiskey;
+		$rate //= $adtsRates[$srIndex];
+		return unless $thiskey eq $key;
+
+		push @frames, [ $pos, $len, 1024 * (($b6 & 0x03) + 1) ];
+		$pos += $len;
+	}
+	return unless @frames && $pos == $size;
+
+	return { 'key' => $key, 'rate' => $rate, 'frames' => \@frames };
+}
+
+#
+# Cut the ADTS frames covering [$t, $t + $len) out of backup segments.
+# $parts = [ { start => secs, adts => \data, info => _adtsFrames result } ]
+# Frames are timed from the start of their segment; a frame is taken if its midpoint lies in the interval,
+# so the result is on the nearest frame boundaries. Returns (\data, time of the first frame, frame count, last frame end).
+#
+sub _cutADTS {
+	my ($parts, $t, $len) = @_;
+
+	my $out = '';
+	my ($first, $count, $end) = (undef, 0, undef);
+
+	for my $part (sort { $a->{'start'} <=> $b->{'start'} } @$parts) {
+		my $info = $part->{'info'};
+		my $ft   = $part->{'start'};
+		for my $f (@{$info->{'frames'}}) {
+			my $fd  = $f->[2] / $info->{'rate'};
+			my $mid = $ft + $fd / 2;
+			# skip frames already covered by the previous segment (overlap from timing errors)
+			if ($mid >= $t && $mid < $t + $len && (!defined $end || $mid >= $end)) {
+				$out  .= substr(${$part->{'adts'}}, $f->[0], $f->[1]);
+				$first //= $ft;
+				$count++;
+				$end = $ft + $fd;
+			}
+			$ft += $fd;
+		}
+	}
+	return (\$out, $first, $count, $end);
+}
+
+#
 # New fetchChunk which uses AnyEvent::HTTP to use HTTP 1.1 persistent TCP connection.
 #
 sub _fetchChunk {
@@ -483,9 +734,15 @@ sub _fetchChunk {
 									$log->warn("Retry $tries/" . CHUNK_MAX_RETRIES . " after error fetching [$chunk->{chunknum}] Status=$status Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
 									$chunk->{'retry_at'} = Time::HiRes::time() + CHUNK_RETRY_DELAY;
 								} elsif (!${*$self}{'_pl_noupdate'}) {
-									# Live stream - skip the missing segment (short audio gap) rather than stopping playback
-									$log->error("Skipping segment [$chunk->{chunknum}] after $tries attempts Status=$status Reason: ". $hdr->{'Reason'} . " URL: " . $hdr->{'URL'});
-									$self->_skipChunk($chunk);
+									# Live stream - take the segment from the backup stream if there is one,
+									# otherwise skip it (short audio gap) rather than stopping playback
+									my $why = "after $tries attempts Status=$status Reason: ". $hdr->{'Reason'} . " URL: " . $hdr->{'URL'};
+									if ($self->_useBackup($chunk)) {
+										$log->warn("Segment [$chunk->{chunknum}] failed $why - trying backup stream");
+									} else {
+										$log->error("Skipping segment [$chunk->{chunknum}] $why");
+										$self->_skipChunk($chunk);
+									}
 								} else {
 									$log->error("Aborting stream - fatal error fetching [$chunk->{chunknum}] Status=$status Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
 									$log->error("Failed URL: ".$hdr->{'URL'} );
@@ -507,6 +764,215 @@ sub _skipChunk {
 
 	@$chunks = grep { $_ != $chunk } @$chunks;
 	${*$self}{'_played'} = $chunk->{'chunknum'} if ($chunk->{'chunknum'} > ${*$self}{'_played'});
+}
+
+#
+# Backup stream.
+#
+# Start rebuilding a missing live segment from the backup stream. Returns 0 if that is not possible
+# (no backup, not ADTS in MPEG-TS, no timing), so the caller skips the segment as before.
+# Otherwise the chunk stays in the list marked 'fetching' until its audio is ready, and is skipped
+# if the backup fails too.
+#
+sub _useBackup {
+	my $self  = shift;
+	my $chunk = shift;
+
+	my $bk = ${*$self}{'_bk'};
+	return 0 unless $bk && !${*$self}{'_pl_noupdate'};
+	return 0 unless ${*$self}{'_hls_transport'} eq 'MPEG2TS-ADTS';
+	return 0 unless defined $self->_chunkTime($chunk);
+
+	$chunk->{'backup'}   = 1;
+	$chunk->{'bk_tries'} = 0;
+	$self->_backupAttempt($chunk);
+	return 1;
+}
+
+# Start time of a chunk on this stream's timeline: from the latest playlist if it is still there
+sub _chunkTime {
+	my ($self, $chunk) = @_;
+	my $t = _tlTime(${*$self}{'_tl'}, $chunk->{'chunknum'});
+	return defined $t ? $t : $chunk->{'t'};
+}
+
+sub _backupAttempt {
+	my $self  = shift;
+	my $chunk = shift;
+	my $bk    = ${*$self}{'_bk'};
+
+	$chunk->{'fetching'} = 1;
+	delete $chunk->{'retry_at'};
+	my $tries = ++$chunk->{'bk_tries'};
+
+	$self->_withBackupPL(BACKUP_PL_MAX_AGE, sub {
+		my $ok = shift;
+		return if ${*$self}{'_close'};
+
+		my $t   = $self->_chunkTime($chunk);
+		my $len = $chunk->{'len'};
+		my (@parts, $coverEnd);
+		if ($ok && defined $t) {
+			for my $seg (@{$bk->{'segs'}}) {
+				my $st = _tlTime($bk->{'tl'}, $seg->{'chunknum'});
+				next unless defined $st && $st < $t + $len && $st + $seg->{'len'} > $t;
+				push @parts, { 'seg' => $seg, 'start' => $st };
+				$coverEnd = $st + $seg->{'len'};
+			}
+		}
+
+		# The backup may be a little behind - wait for the segment that covers the end
+		if ((!@parts || $coverEnd < $t + $len - 0.05) && $tries < BACKUP_MAX_TRIES) {
+			$log->info("Backup for [$chunk->{chunknum}]: " . ($ok ? scalar(@parts) . " segment(s), not covered to the end yet" : "no playlist") . " - attempt $tries/" . BACKUP_MAX_TRIES);
+			delete $chunk->{'fetching'};
+			$chunk->{'retry_at'} = Time::HiRes::time() + BACKUP_RETRY_DELAY;
+			return;
+		}
+
+		if (!@parts) {
+			$self->_backupFailed($chunk, $ok ? 'no matching segment in backup playlist' : 'backup playlist could not be fetched');
+			return;
+		}
+
+		$self->_fetchBackupSegments($chunk, \@parts, $t);
+	});
+}
+
+sub _fetchBackupSegments {
+	my ($self, $chunk, $parts, $t) = @_;
+	my $bk = ${*$self}{'_bk'};
+
+	my $pending = scalar @$parts;
+	my $done = sub {
+		return if --$pending > 0 || ${*$self}{'_close'};
+		$self->_assembleBackup($chunk, [ grep { $_->{'adts'} } @$parts ], $t);
+	};
+
+	for my $part (@$parts) {
+		my $url = $part->{'seg'}{'url'};
+		if (my $cached = $bk->{'cache'}{$url}) {
+			@$part{'adts', 'info'} = @$cached;
+			$done->();
+			next;
+		}
+		$self->_backupRequest($url, sub {
+			my ($body, $hdr) = @_;
+			if ($hdr->{'Status'} =~ /^20[01234]$/) {
+				my $adts = Plugins::PlayHLS::HLSmpeg2::ParseMPEG2chunk($body, ${*$self}{'_hls_mpeg2_audio_pid'}, ${*$self}{'_hls_mpeg2_metadata_pid'});
+				my $info = _adtsFrames($adts);
+				if ($info) {
+					@$part{'adts', 'info'} = ($adts, $info);
+					$bk->{'cache'}{$url} = [ $adts, $info ];
+					push @{$bk->{'cacheq'}}, $url;
+					delete $bk->{'cache'}{shift @{$bk->{'cacheq'}}} while @{$bk->{'cacheq'}} > BACKUP_CACHE_SIZE;
+				} else {
+					$log->warn("Backup segment is not clean ADTS audio: $url");
+				}
+			} else {
+				$log->warn("Backup segment fetch failed Status=" . $hdr->{'Status'} . " Reason: " . $hdr->{'Reason'} . " URL: $url");
+			}
+			$done->();
+		});
+	}
+}
+
+sub _assembleBackup {
+	my ($self, $chunk, $parts, $t) = @_;
+	my $bk  = ${*$self}{'_bk'};
+	my $len = $chunk->{'len'};
+
+	return $self->_backupFailed($chunk, 'no backup segment could be fetched') unless @$parts;
+
+	my $key = ${*$self}{'_adts_key'};
+	if (defined $key && grep { $_->{'info'}{'key'} ne $key } @$parts) {
+		return $self->_backupFailed($chunk, "backup audio format differs ($parts->[0]{info}{key}, stream $key)");
+	}
+
+	my ($data, $first, $count, $end) = _cutADTS($parts, $t, $len);
+	return $self->_backupFailed($chunk, 'backup segments do not cover the missing time') unless $count;
+
+	my $err = (_tlError(${*$self}{'_tl'}) || 0) + (_tlError($bk->{'tl'}) || 0);
+	$log->warn(sprintf("Using backup stream for segment [%s] (offset %.2f s into backup segment [%s], %d frames = %.2f of %.2f s, timing +/- %.2f s)",
+		$chunk->{'chunknum'}, $t - $parts->[0]{'start'}, $parts->[0]{'seg'}{'chunknum'}, $count, $end - $first, $len, $err));
+
+	delete $chunk->{'fetching'};
+	$chunk->{'adts'}     = 1;  # already ADTS - sysread must not parse it as MPEG-TS
+	$chunk->{'chunkref'} = $data;
+}
+
+sub _backupFailed {
+	my ($self, $chunk, $why) = @_;
+	$log->error("Skipping segment [$chunk->{chunknum}] - backup stream failed: $why");
+	delete $chunk->{'fetching'};
+	$self->_skipChunk($chunk);
+}
+
+#
+# Call $cb->($ok) with $bk->{segs} and the backup timeline updated from a backup playlist
+# no older than $maxage secs. Requests made while one is in flight share it.
+#
+sub _withBackupPL {
+	my ($self, $maxage, $cb) = @_;
+	my $bk = ${*$self}{'_bk'};
+
+	if ($bk->{'fetched'} && Time::HiRes::time() - $bk->{'fetched'} < $maxage) {
+		$cb->(1);
+		return;
+	}
+
+	push @{$bk->{'waiters'}}, $cb;
+	return if $bk->{'pl_busy'};
+	$bk->{'pl_busy'} = 1;
+
+	$self->_backupRequest($bk->{'url'}, sub {
+		my ($body, $hdr) = @_;
+		delete $bk->{'pl_busy'};
+		my $ok = 0;
+
+		if ($hdr->{'Status'} eq '200') {
+			$body = Plugins::PlayHLS::m3u8Utils::test_unzip_m3u8($body);
+			my @lines = Plugins::PlayHLS::m3u8Utils::tidym3u8body($body);
+			if (@lines && shift(@lines) =~ /#EXTM3U/) {
+				my $pl = _parseSegments(\@lines, $bk->{'url'});
+				_tlObserve($bk->{'tl'}, $pl->{'segments'});
+				$bk->{'segs'}    = $pl->{'segments'};
+				$bk->{'fetched'} = Time::HiRes::time();
+				$ok = 1;
+				$log->is_debug && $log->debug(sprintf("Backup playlist: %d segments, timeline +/- %.3f s (%d observations), stream +/- %.3f s",
+					scalar @{$pl->{'segments'}}, _tlError($bk->{'tl'}) // -1, $bk->{'tl'}{'n'} // 0, _tlError(${*$self}{'_tl'}) // -1));
+			} else {
+				$log->warn("Backup playlist is not a m3u8 playlist: $bk->{url}");
+			}
+		} else {
+			$log->warn("Backup playlist fetch failed Status=" . $hdr->{'Status'} . " Reason: " . $hdr->{'Reason'} . " URL: $bk->{url}");
+		}
+
+		my @waiters = @{$bk->{'waiters'}};
+		$bk->{'waiters'} = [];
+		$_->($ok) for @waiters;
+	});
+}
+
+# HTTP GET for the backup stream. The request guard is kept until the callback has run, so the request
+# is cancelled when the stream object goes away.
+sub _backupRequest {
+	my ($self, $url, $cb) = @_;
+	my $bk = ${*$self}{'_bk'};
+
+	my $id = ++$bk->{'reqid'};
+	my $finished = 0;
+	my $guard = http_request( GET => $url,
+					headers => { 'User-Agent' => $useragentstring, 'Cache-Control' => 'no-cache', 'Pragma' => 'no-cache' },
+					timeout => BACKUP_TIMEOUT,
+					cookie_jar => ${*$self}{'_cookies'},
+					sub {
+						$finished = 1;
+						delete $bk->{'req'}{$id};
+						return if ${*$self}{'_close'};
+						$cb->(@_);
+					}
+				);
+	$bk->{'req'}{$id} = $guard unless $finished;
 }
 
 sub isRemote { 1 }
@@ -599,13 +1065,20 @@ sub sysread {
 # Scanning stream has determined the audio format and transprot - only 3 types supported MPEG2-ADTS, MPEG2-MP3 Packed-AAC and PAcked-MP3
 #
 		if ($hls_transport eq 'MPEG2TS-ADTS' || $hls_transport eq 'MPEG2TS-MP3') {
-			if ($nextpos == 0) {
+			if ($nextpos == 0 && !$chunks->[0]->{'adts'}) {
 
 #  HLS uses a restricted set of MPEG-2 format.  Each chunk includes a PAT, PMT and audio all in same chunk. There is a single audio stream.
 #  So all MPEG2 data (e.g.PIDs, PES, program number) are self contained.
 
 				my $mpegdata = Plugins::PlayHLS::HLSmpeg2::ParseMPEG2chunk(${$chunks->[0]->{'chunkref'}},$hls_mpeg2_audio_pid, $hls_mpeg2_metadata_pid);
 				$chunks->[0]->{'chunkref'} = $chunkref = $mpegdata;
+				$chunks->[0]->{'adts'} = 1;
+
+				# Remember the audio format, so audio from a backup stream can be checked against it
+				if (${*$self}{'_bk'} && !defined ${*$self}{'_adts_key'} && $hls_transport eq 'MPEG2TS-ADTS' && $mpegdata) {
+					my $info = _adtsFrames($mpegdata);
+					${*$self}{'_adts_key'} = $info->{'key'} if $info;
+				}
 			}
 			
 			if ($nextpos <= length($$chunkref) && length($_[1]) < $maxBytes ) {
@@ -713,15 +1186,27 @@ sub sysread {
 	# refetch playlist if not a fixed list
 	if (${*$self}{'_pl_refetch'} && ( time() > ${*$self}{'_pl_refetch'}) ) {
 		$self->_fetchPL(${*$self}{'_pl_url'});
-	} 
+	}
+
+	# keep the backup stream's timeline up to date, so it is precise when it is needed
+	if ((my $bk = ${*$self}{'_bk'}) && !${*$self}{'_pl_noupdate'}) {
+		if (Time::HiRes::time() >= $bk->{'next_poll'}) {
+			$bk->{'next_poll'} = Time::HiRes::time() + BACKUP_POLL_INTERVAL;
+			$self->_withBackupPL(0, sub {});
+		}
+	}
 
 	# fetch more chunks
-	
+
 	for my $i (0 .. PRE_FETCH) {
 		my $new = $chunks->[$i];
 		if ($new && !$new->{'chunkref'} && !$new->{'fetching'}
 			&& (!$new->{'retry_at'} || Time::HiRes::time() >= $new->{'retry_at'})) {
-			$self->_fetchChunk($new);
+			if ($new->{'backup'}) {
+				$self->_backupAttempt($new);
+			} else {
+				$self->_fetchChunk($new);
+			}
 			last;
 		}
 	}

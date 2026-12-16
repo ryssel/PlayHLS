@@ -1,12 +1,12 @@
-# PlayHLS 2.12.1 (live retry patch)
+# PlayHLS 2.13.0 (live stream patches)
 
 A patched copy of **PlayHLS 2.12** by bpa, the Lyrion Music Server (LMS) plugin that plays HLS
 streams without external transcoding. The protocol handler goes back to Triode (2015).
 
 - **Original plugin:** [bpa-code/bpaplugins](https://github.com/bpa-code/bpaplugins), installed through the repository
   `http://bpa-code.github.io/bpaplugins/repo-playhls-v2.xml`.
-- **This patch:** only changes how **live** streams (no `#EXT-X-ENDLIST`) handle HTTP errors. Everything else is
-  unchanged from 2.12. The tag `v2.12-upstream` holds the untouched original, so
+- **This patch:** only changes how **live** streams (no `#EXT-X-ENDLIST`) handle HTTP errors and missing segments.
+  Everything else is unchanged from 2.12. The tag `v2.12-upstream` holds the untouched original, so
   `git diff v2.12-upstream` shows the whole patch.
 
 ## The problem
@@ -40,12 +40,38 @@ before the stream is aborted.
 All of this is in `HLSPLAY.pm`. The limits are constants at the top of the file (`PL_MAX_RETRIES`,
 `PL_RETRY_DELAY`, `CHUNK_MAX_RETRIES`, `CHUNK_RETRY_DELAY`).
 
+## What 2.13.0 adds: missing segments from the backup stream
+
+Skipping a segment still leaves a gap of one segment (about 7 s on DR). Many broadcasters, DR included, list a
+**redundant stream** in the master playlist: a second entry with the same `BANDWIDTH` and `CODECS`, from a separate
+encoder and CDN path (HLS spec, section 6.2.3). 2.13.0 uses it to fill the gap:
+
+1. When PlayHLS parses the master playlist, it remembers the backup entry for the stream it plays.
+2. While playing, it keeps a timeline for both streams from `#EXT-X-PROGRAM-DATE-TIME`. DR gives these times in
+   whole seconds. Each playlist refetch rounds a different segment start, so intersecting the intervals narrows
+   both timelines to a few hundredths of a second within minutes. The backup playlist is fetched once a minute
+   for this (`BACKUP_POLL_INTERVAL`).
+3. When a live segment still fails after its retries, PlayHLS fetches the backup playlist and the one or two backup
+   segments that cover the same time. It cuts their AAC (ADTS) frames to exactly that interval and plays the
+   result in place of the missing segment.
+4. If that is not possible, the segment is skipped as in 2.12.1. This happens with no backup in the master,
+   with transports other than AAC in MPEG-TS, without `PROGRAM-DATE-TIME`, when the backup also fails, or when the
+   audio format differs. If the backup is a little behind, PlayHLS tries up to 5 times, 2 s apart.
+
+The segment numbers on the two streams differ, and their segment boundaries do not line up (on DR they are about
+2.5 s apart). That is why the matching uses time and not sequence numbers. On live DR P4 data, a segment rebuilt this way
+correlates at 0.99 with the original and is within a few tens of milliseconds of it. The log shows
+`Using backup stream for segment [N] (offset ... s, timing +/- ... s)` at warn level, and an error only when a
+segment is really skipped.
+
+Streams without a backup entry behave exactly as in 2.12.1.
+
 ## Install through the LMS plugin manager
 
 1. In LMS, go to *Settings → Manage Plugins*.
 2. At the bottom, add this URL under *Additional Repositories*:
    `https://github.com/ryssel/PlayHLS/releases/latest/download/repo.xml`
-3. Install or update **PlayHLS** to 2.12.1, then restart LMS when asked.
+3. Install or update **PlayHLS** to 2.13.0, then restart LMS when asked.
 
 LMS offers whichever repository has the highest version of PlayHLS. If bpa releases a newer
 version, LMS will offer that version, and it will not contain this patch unless it was taken upstream.
@@ -64,10 +90,12 @@ with the zip's SHA1. The version comes from `install.xml`. The zip is reproducib
 
 ```
 perl -It/stubs t/live_retry.t ./HLSPLAY.pm
+perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
-These are offline tests with stubbed LMS modules and scripted HTTP responses. The patched code passes all 11
-tests. The original 2.12 fails the 6 tests that cover live streams. `t/`, `build.py` and this README are not
+These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (34 tests) covers the
+timeline, the ADTS cutting, the backup path with its fallbacks, and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.
 
 ## License

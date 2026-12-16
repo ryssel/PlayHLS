@@ -65,13 +65,13 @@ def write_repo_xml(version: str, url: str, sha: str) -> Path:
     xml = f"""<?xml version="1.0"?>
 <extensions>
 	<details>
-		<title lang="EN">PlayHLS (ryssel live-retry patch)</title>
+		<title lang="EN">PlayHLS (ryssel live-retry and backup-stream patch)</title>
 	</details>
 	<plugins>
 		<plugin name="PlayHLS" version="{version}" minTarget="7.7" maxTarget="*">
-			<title lang="EN">PlayHLS V2.x (live retry patch)</title>
-			<desc lang="EN">PlayHLS {version} - bpa's PlayHLS 2.12 with retry instead of stopping on transient HTTP errors in live streams</desc>
-			<creator>bpa (live retry patch: ryssel)</creator>
+			<title lang="EN">PlayHLS V2.x (live retry and backup stream patch)</title>
+			<desc lang="EN">PlayHLS {version} - bpa's PlayHLS 2.12 with retry instead of stopping on transient HTTP errors in live streams, and missing live segments filled in from the backup stream</desc>
+			<creator>bpa (live stream patches: ryssel)</creator>
 			<url>{url}</url>
 			<sha>{sha}</sha>
 		</plugin>
