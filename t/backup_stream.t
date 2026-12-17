@@ -23,9 +23,9 @@ sub t { my ($n, $c) = @_; if ($c) { $ok++; print "ok   $n\n" } else { $fail++; p
 sub near { abs($_[0] - $_[1]) < ($_[2] // 1e-6) }
 
 # --- HTTP stub: routes URL -> [status, body]; unknown URLs give 404
-our %ROUTE; our @GETS;
+our %ROUTE; our @GETS; our @TIMEOUTS;
 *Plugins::PlayHLS::HLSPLAY::http_request = sub {
-	my $cb = pop; my %a = @_; push @GETS, $a{GET};
+	my $cb = pop; my %a = @_; push @GETS, $a{GET}; push @TIMEOUTS, $a{timeout};
 	my $r = $ROUTE{$a{GET}};
 	$r = shift @$r if ref $r eq 'ARRAY' && ref $r->[0] eq 'ARRAY';   # list of responses
 	my ($st, $body) = $r ? @$r : (404, '');
@@ -154,7 +154,7 @@ sub stream {
 	if (my $bu = $C->backupUrlFor($N)) {
 		${*$s}{_bk} = { url => $bu, tl => {}, segs => [], cache => {}, cacheq => [], waiters => [], next_poll => 9e9 };
 	}
-	Plugins::PlayHLS::HLSPLAY::_parsePL(playlist(100, $T, 5, 'n'), {}, $s, $N, 0);
+	Plugins::PlayHLS::HLSPLAY::_parsePL($o{first} // playlist(100, $T, 5, 'n'), {}, $s, $N, 0);
 	# a chunk being played ahead of them (audio buffered ahead of 103), unless the test wants 103 at the head
 	unshift @{${*$s}{_chunks}}, { chunknum => 102, len => 6.82667, adts => 1, chunkref => \segdata('N102') } unless $o{at_head};
 	if ($o{low}) {   # little audio left: 102..104 played, only 105 (fetched) ahead
@@ -593,6 +593,61 @@ for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off 
 	t('V4 second 597 in a row: failure, backup takes over', ${*$s}{_fo} && ${*$s}{_pl_failcount} == 1 && synth($s) eq '106,107');
 	my $s2 = stream(no_backup => 1); $ROUTE{$N} = [597, '']; $s2->_fetchPL($N) for 1 .. 5;
 	t('V4 no backup: 597 always the quick retry (unchanged)', !${*$s2}{_close} && (${*$s2}{_pl_failcount} // 0) == 0);
+}
+
+{   # W1 (review 4) newest normal segment is short (2.5 s of ~6 s): no false renumbering when the playlist comes back
+	my $short = playlist(100, $T, 5, 'n') =~ s/#EXTINF:6.82667, no desc\nn-104.ts/#EXTINF:2.5, no desc\nn-104.ts/r;
+	my $s = stream(ok103 => 1, first => $short); $ROUTE{$N} = [404, '']; plfail($s);
+	t('W1 failover armed, nothing made (audio buffered)', ${*$s}{_fo} && !synth($s));
+	my @before = map { $_->{chunknum} } @{${*$s}{_chunks}}; my $played = ${*$s}{_played};
+	$ROUTE{$N} = [200, $short]; plfail($s);
+	t('W1 no renumbering, chunk numbers and played unchanged',
+		!grep({ /Segment numbers of the normal stream changed/ } @LOG) && ${*$s}{_played} == $played
+		&& join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq join(',', @before) && !${*$s}{_fo});
+	my $long = playlist(100, $T, 5, 'n') =~ s/#EXTINF:6.82667, no desc\nn-104.ts/#EXTINF:13, no desc\nn-104.ts/r;
+	my $s2 = stream(ok103 => 1, first => $long); $ROUTE{$N} = [404, '']; plfail($s2); $ROUTE{$N} = [200, $long]; plfail($s2);
+	t('W1 long newest segment (13 s): no renumbering either', !grep({ /changed by/ } @LOG) && !${*$s2}{_fo});
+}
+{   # W2 (review 4) normal playlist comes back with ENDLIST and lists chunks made from the backup: taken from it
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	t('W2 made 106,107', synth($s) eq '106,107');
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 5, 'n') . "#EXT-X-ENDLIST\n"]; plfail($s);   # lists 103..107, ends
+	t('W2 stream ended, 106 and 107 fetched from the normal stream', !${*$s}{_fo} && !synth($s) && ${*$s}{_pl_noupdate}
+		&& chunk($s, 106) && chunk($s, 106)->{url} eq 'https://cdn/live/s/n-105.ts' && chunk($s, 107)->{url} eq 'https://cdn/live/s/n-106.ts'
+		&& (grep { /back after .* \(stream ended\) - 2 segment\(s\) were made from the backup stream, 2 taken/ } @LOG) == 1);
+}
+{   # W3 (review 4) shorter timeout and the 597 rule only where the backup can take over
+	my $s = stream(ok103 => 1, transport => 'MPEG2TS-MP3', backup_segments => 8); $ROUTE{$N} = [597, '']; @TIMEOUTS = ();
+	$s->_fetchPL($N) for 1 .. 5;
+	t('W3 MP3 in TS with a backup: 597 stays the quick retry, never closed', !${*$s}{_close} && (${*$s}{_pl_failcount} // 0) == 0);
+	t('W3 MP3 in TS with a backup: normal 30 s playlist timeout', $TIMEOUTS[0] == 30);
+	my $s2 = stream(ok103 => 1, backup_segments => 8); @TIMEOUTS = (); $ROUTE{$N} = [404, '']; $s2->_fetchPL($N);
+	t('W3 AAC in TS with a backup: 10 s timeout', $TIMEOUTS[0] == 10);
+}
+{   # W4 (review 4) overlap at the switch back is dropped also when the chunk ends up filled from the backup
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $c = chunk($s, 106);
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 6, 'n')]; plfail($s);   # normal 2 s earlier
+	my $skip = $c->{skip};
+	t('W4 overlap set on 106', !$c->{synthetic} && $skip && $skip > 1.3);
+	$ROUTE{"https://cdn/live/s/n-105.ts"} = [404, '']; ${*$s}{_adts_key} = '1/3/2'; played_to($s, 105);
+	for (1 .. 3) { delete $c->{retry_at}; $s->_fetchChunk($c) }
+	my @l = $c->{chunkref} ? labels(${$c->{chunkref}}) : ();
+	t("W4 filled from the backup with the overlap dropped (" . scalar(@l) . " frames)", @l && abs(@l - (320 - $skip / $FD)) <= 2 && !$c->{skip});
+}
+for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk falls back to the normal stream: the junction moves to it
+	my ($shift, $how) = @$v;
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107)); $c6->{fetching} = 1; my $t6 = $c6->{t};
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG + $shift, 6, 'n')]; plfail($s);   # lists 103..108
+	t("W5 $how: correction set on 107", $shift < 0 ? $c7->{skip} : $c7->{gap});
+	$s->_backupFailed($c6, 'test');
+	if ($shift < 0) {
+		t('W5 overlap: moved to 106 (now normal), removed from 107', !$c6->{synthetic} && $c6->{skip} && near($c6->{skip}, $t6 - $c6->{t}, 0.01) && !$c7->{skip});
+	} else {
+		t('W5 gap: 107 no longer runs on from the backup, taken from the normal stream', !$c6->{synthetic} && !$c7->{synthetic}
+			&& !$c7->{gap} && $c7->{url} eq 'https://cdn/live/s/n-106.ts' && near($c7->{len}, 6.82667, 0.001));
+	}
 }
 
 # ---------------------------------------------------------------- master playlist
