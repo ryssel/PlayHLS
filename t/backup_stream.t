@@ -28,6 +28,7 @@ our %ROUTE; our @GETS; our @TIMEOUTS;
 	my $cb = pop; my %a = @_; push @GETS, $a{GET}; push @TIMEOUTS, $a{timeout};
 	my $r = $ROUTE{$a{GET}};
 	$r = shift @$r if ref $r eq 'ARRAY' && ref $r->[0] eq 'ARRAY';   # list of responses
+	$r = $r->() if ref $r eq 'CODE';
 	my ($st, $body) = $r ? @$r : (404, '');
 	$cb->($body, { Status => $st, Reason => "r$st", URL => $a{GET} });
 	return 1;
@@ -648,6 +649,45 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 		t('W5 gap: 107 no longer runs on from the backup, taken from the normal stream', !$c6->{synthetic} && !$c7->{synthetic}
 			&& !$c7->{gap} && $c7->{url} eq 'https://cdn/live/s/n-106.ts' && near($c7->{len}, 6.82667, 0.001));
 	}
+}
+
+{   # X1 (review 5) a chunk waiting to retry is passed by the next one: both stay backup audio, one switch back after them
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107));
+	$c6->{retry_at} = Time::HiRes::time() + 2; $c7->{chunkref} = \segdata('B'); $c7->{adts} = 1;   # 107 filled before 106
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 6, 'n')]; plfail($s);   # lists 103..108
+	t('X1 106 stays backup (normal segment as fallback), 107 filled, 108 from the normal stream',
+		$c6->{synthetic} && $c6->{normal} && $c7->{chunkref} && chunk($s, 108) && !chunk($s, 108)->{synthetic} && !${*$s}{_fo});
+}
+{   # X2 (review 5) everything made was filled and the normal playlist ends just there: the junction is checked when the next chunk appears
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	$_->{chunkref} = \segdata('B'), $_->{adts} = 1 for chunk($s, 106), chunk($s, 107);
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 5, 'n')]; plfail($s);   # lists 103..107, normal 2 s earlier
+	t('X2 failover over, junction kept for 108', !${*$s}{_fo} && ${*$s}{_fo_junction} && ${*$s}{_fo_junction}[0] == 108);
+	$ROUTE{$N} = [200, playlist(103, $T + 3 * $SEG - 2, 5, 'n')]; plfail($s);   # lists 104..108
+	my $c8 = chunk($s, 108);
+	t('X2 108 gets the overlap dropped', $c8 && $c8->{skip} && $c8->{skip} > 1.3 && $c8->{skip} < 3 && !${*$s}{_fo_junction});
+}
+{   # X3 (review 5) a backup request that only ran out of our own short timeout does not mark the backup as failed
+	my $s = stream(); my $bk = ${*$s}{_bk};
+	$ROUTE{$B} = sub { Time::HiRes::sleep(0.9); [599, ''] }; delete $bk->{fetched};
+	$s->_withBackupPL(0, Time::HiRes::time() + 0.5, sub {});   # timeout cut to 1 s
+	t('X3 cut-short timeout: backup not marked as failed', !defined $bk->{failed_at});
+	$ROUTE{$B} = [599, '']; delete $bk->{fetched}; $s->_withBackupPL(0, undef, sub {});
+	t('X3 a real failure still marks it', defined $bk->{failed_at});
+}
+{   # X4 (review 5) normal stream comes back with its clock 30 s off but the same numbers: no renumbering
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG + 30, 6, 'n')]; plfail($s);   # lists 103..108
+	t('X4 numbers kept: 106,107 from the normal stream, 108 follows', !grep({ /changed by/ } @LOG) && ${*$s}{_played} == 104
+		&& join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '105,106,107,108' && chunk($s, 106)->{url} eq 'https://cdn/live/s/n-105.ts');
+}
+{   # X5 (review 5) renumbering brings the played position to 0: the playlist is not trimmed like a first playlist
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s); played_to($s, 105);
+	$ROUTE{"https://cdn/live/s/n-$_.ts"} = [200, segdata("N" . ($_ + 1))] for 0 .. 9;
+	$ROUTE{$N} = [200, playlist(0, $T + 5 * $SEG, 10, 'n')]; plfail($s);   # 1..10; 3 starts where 108 would
+	t('X5 renumbered by -105, all of 1..10 kept', grep({ /changed by -105/ } @LOG) && ${*$s}{_played} == 0
+		&& join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '1,2,3,4,5,6,7,8,9,10');
 }
 
 # ---------------------------------------------------------------- master playlist
