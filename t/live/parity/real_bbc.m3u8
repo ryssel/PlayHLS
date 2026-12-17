@@ -1,0 +1,18 @@
+#EXTM3U
+#EXT-X-VERSION:3
+## Created with Unified Streaming Platform  (version=1.13.5-30103)
+#EXT-X-MEDIA-SEQUENCE:280848312
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-TARGETDURATION:6
+#USP-X-TIMESTAMP-MAP:MPEGTS=2979799456,LOCAL=2026-12-16T13:53:10.400000Z
+#EXT-X-PROGRAM-DATE-TIME:2026-12-16T13:53:10.400000Z
+#EXTINF:6.4, no desc
+bbc_radio_one-audio=96000-280848312.ts
+#EXTINF:6.4, no desc
+bbc_radio_one-audio=96000-280848313.ts
+#EXTINF:6.4, no desc
+bbc_radio_one-audio=96000-280848314.ts
+#EXTINF:6.4, no desc
+bbc_radio_one-audio=96000-280848315.ts
+#EXTINF:6.4, no desc
+bbc_radio_one-audio=96000-280848316.ts
