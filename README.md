@@ -83,8 +83,9 @@ segments, so it retried the playlist while the buffer ran dry, and there was sil
 stream carry playback until the normal playlist is back:
 
 1. From the first failed fetch of the normal playlist (live stream, backup known, AAC in MPEG-TS, with
-   `PROGRAM-DATE-TIME`), PlayHLS continues the chunk list from the backup once the audio ahead is down to two
-   segments (`FAILOVER_LOW_SEGS`), so a single failed fetch changes nothing you hear. Each new chunk gets the next chunk
+   `PROGRAM-DATE-TIME`), PlayHLS continues the chunk list from the backup once the retry has failed too or 4 s
+   have passed (`FAILOVER_GRACE`), and the audio ahead is down to two segments (`FAILOVER_LOW_SEGS`), so a single
+   failed fetch changes nothing you hear. Each new chunk gets the next chunk
    number of the normal stream and a start time continued from its timeline at the average segment length. It
    is filled from the backup segments that cover that time, as in 2.13.0, so the chunks join without gap or
    overlap. Chunks are only made as far as the backup playlist reaches.
@@ -129,7 +130,7 @@ perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
 These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
-retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (152 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (157 tests) covers the
 timeline, the ADTS cutting, the backup path with its fallbacks, the playlist failover (outage with the backup
 carrying playback, switch back, both down, backup stalled or unusable), and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.

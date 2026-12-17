@@ -67,6 +67,8 @@ use constant FAILOVER_MAX_FAILS   => 3;  # chunks in a row the backup could not 
 use constant FAILOVER_WARN_EVERY  => 20; # while the backup plays, log the normal playlist retry at warn only every n-th time
 use constant FAILOVER_EXTEND      => 2;  # secs between extensions of the chunk list from the backup (from sysread)
 use constant FAILOVER_MAX_MAKE    => 20; # chunks made from the backup in one extension at most
+use constant FAILOVER_GRACE       => 4;  # secs after the first playlist failure before chunks are made from the backup (one retry),
+                                         # unless it failed again: a single failed fetch leaves the audio alone
 use constant FAILOVER_LOW_SEGS    => 2;  # chunks are made from the backup only once the audio ahead is down to this many
                                          # segments, so a single failed playlist fetch does not bring in backup audio
 use constant PL_BACKUP_TIMEOUT    => 10; # HTTP timeout of the live playlist when a backup is known, so a hanging request
@@ -1088,9 +1090,7 @@ sub _assembleBackup {
 	$log->$level(sprintf("Using backup stream for segment [%s] (offset %.2f s into backup segment [%s], %d frames = %.2f of %.2f s, timing +/- %.2f s)",
 		$chunk->{'chunknum'}, $t - $parts->[0]{'start'}, $parts->[0]{'seg'}{'chunknum'}, $count, $end - $first, $len, $err));
 
-	# first normal chunk after a switch back that overlaps the backup audio before it: the overlap is dropped here too
-	$data = _dropLeadingAudio($data, $chunk->{'skip'}) if $chunk->{'skip'};
-	delete @$chunk{qw(fetching skip junction)};
+	delete $chunk->{'fetching'};   # an overlap to drop ('skip') is dropped when the chunk is played
 	$chunk->{'adts'}     = 1;  # already ADTS - sysread must not parse it as MPEG-TS
 	$chunk->{'chunkref'} = $data;
 	@{${*$self}{'_fo'}}{'fails', 'progress'} = (0, Time::HiRes::time()) if $chunk->{'synthetic'} && ${*$self}{'_fo'};
@@ -1279,8 +1279,10 @@ sub _extendFromBackup {
 
 		my ($num, $t, $len) = $self->_nextChunk or return;
 
-		# enough audio ahead (normal chunks still in the list): nothing to make yet, but that is not a failure
-		if ($self->_audioAhead > FAILOVER_LOW_SEGS * $len) {
+		# a single failed fetch (the retry may still bring the normal playlist back), or enough audio ahead (normal
+		# chunks still in the list): nothing to make yet, but that is not a failure
+		my $early = Time::HiRes::time() - $fo->{'since'} < FAILOVER_GRACE && (${*$self}{'_pl_failcount'} // 0) < 2;
+		if ($early || $self->_audioAhead > FAILOVER_LOW_SEGS * $len) {
 			$fo->{'progress'} = Time::HiRes::time();
 			return;
 		}
@@ -1653,6 +1655,10 @@ sub sysread {
 					my $info = _adtsFrames($mpegdata);
 					${*$self}{'_adts_key'} = $info->{'key'} if $info;
 				}
+			}
+			# a chunk filled from the backup that starts with an overlap (switch back): dropped now, when it is played
+			if ($nextpos == 0 && (my $skip = delete $chunks->[0]->{'skip'})) {
+				$chunks->[0]->{'chunkref'} = $chunkref = _dropLeadingAudio($chunkref, $skip);
 			}
 			
 			if ($nextpos <= length($$chunkref) && length($_[1]) < $maxBytes ) {

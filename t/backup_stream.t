@@ -353,11 +353,13 @@ sub drain { my ($s, $keep) = @_; my $out = '';   # play everything there is, exc
 		$out .= $buf if $n; push @PLAYED, $head->{chunknum} if !grep { $_ == $head } @$ch; ${*$s}{_pl_refetch} = undef }
 	return $out }
 sub played_to { my ($s, $n) = @_; ${*$s}{_chunks} = [ grep { $_->{chunknum} > $n } @{${*$s}{_chunks}} ]; ${*$s}{_played} = $n }
+# first playlist failure, and the grace period passed (a single failed fetch makes nothing at once)
+sub fostart { my $s = shift; plfail($s); if (my $fo = ${*$s}{_fo}) { $fo->{since} -= 5; $s->_extendFromBackup } }
 sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{synthetic} } @{${*$s}{_chunks}} }
 
 {   # F1 first playlist failure: chunks after the playlist are made from the backup as far as it covers
 	my $s = stream(ok103 => 1, low => 1, backup_segments => 8);
-	$ROUTE{$N} = [404, '']; plfail($s);
+	$ROUTE{$N} = [404, '']; fostart($s);
 	t('F1 failover started, warn logged once', ${*$s}{_fo} && (grep { /continuing from the backup stream/ } @LOG) == 1);
 	t('F1 chunks 106, 107 made (backup covers to T+52.6, 108 would end at T+54.6)', synth($s) eq '106,107');
 	t('F1 not closed, retry scheduled', !${*$s}{_close} && ${*$s}{_pl_failcount} == 1);
@@ -430,7 +432,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 }
 {   # F8 normal playlist answers again but is behind: the backup keeps going until it catches up
 	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, ''];
-	plfail($s); t('F8 made 106,107', synth($s) eq '106,107');
+	fostart($s); t('F8 made 106,107', synth($s) eq '106,107');
 	$ROUTE{$N} = [200, playlist(101, $T + $SEG, 5, 'n')];   # still ends at 106
 	backup_grows($s, 9); played_to($s, 106); plfail($s);
 	t('F8 behind (newest 106 < 107): still on backup, extended to 108', ${*$s}{_fo} && synth($s) eq '107,108');
@@ -442,7 +444,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	my $s = stream(ok103 => 1, backup_segments => 8); my @pending;
 	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
 		my %a = @_[0 .. $#_ - 1]; if ($a{GET} eq $B) { push @pending, $_[-1]; return bless [], 'Guard' } $real->(@_) } };
-	$ROUTE{$N} = [404, '']; plfail($s);
+	$ROUTE{$N} = [404, '']; fostart($s);
 	t('F9 extension waits for the backup playlist', ${*$s}{_fo} && !synth($s) && @pending == 1);
 	$s->close; my $weak = $s; Scalar::Util::weaken($weak); undef $s; @pending = ();
 	t('F9 stream object freed after close', !defined $weak);
@@ -452,7 +454,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
 		my %a = @_[0 .. $#_ - 1]; $to{$a{GET}} = $a{timeout};
 		if ($a{GET} eq $N && $main::HANG) { push @pending, $_[-1]; return bless [], 'Guard' } $real->(@_) } };
-	$ROUTE{$N} = [404, '']; plfail($s);
+	$ROUTE{$N} = [404, '']; fostart($s);
 	t('R1 first failing fetch: timeout 10 s (backup known)', ($to{$N} // 0) == 10);
 	local $main::HANG = 1; plfail($s);   # this request never answers
 	t('R1 retry while failing over: timeout 5 s, request pending', ($to{$N} // 0) == 5 && @pending == 1);
@@ -472,7 +474,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	t('R2 no progress for 30 s: closed although the backup playlist advances', ${*$s}{_close});
 }
 {   # R3 (review) normal playlist returns empty during failover: chunks are still made from the backup
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	$ROUTE{$N} = [200, "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:120\n"]; plfail($s);
 	t('R3 empty playlist: _pl_end kept, still failing over', ${*$s}{_pl_end} && ${*$s}{_fo});
 	delete ${*$s}{_pl_end};   # also without it (e.g. a playlist without PDT)
@@ -480,13 +482,13 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	t('R3 without _pl_end: continues from the last chunk made', synth($s) eq '107,108');
 }
 {   # R4 (review) a behind normal playlist does not move the time of chunks made from the backup
-	my $s2 = stream(ok103 => 1, low => 1, backup_segments => 9); $ROUTE{$N} = [404, '']; plfail($s2);
+	my $s2 = stream(ok103 => 1, low => 1, backup_segments => 9); $ROUTE{$N} = [404, '']; fostart($s2);
 	my $c2 = chunk($s2, 107); my $t0 = $c2->{t} += 0.4;
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 5, 'n')]; plfail($s2);   # newest 107 < 108 needed: behind
 	t('R4 behind playlist listing 107: still synthetic, time unchanged', ${*$s2}{_fo} && $c2->{synthetic} && near($s2->_chunkTime($c2), $t0));
 }
 {   # R5 (review) backup media sequence restarts lower: still counts as advancing
-	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	${*$s}{_bk}{advanced} = Time::HiRes::time() - 40;
 	$ROUTE{$B} = [200, playlist(1, $T + 60, 3, 'b')]; delete ${*$s}{_bk}{fetched}; plfail($s);
 	t('R5 lower sequence (encoder restart) refreshes liveness', Time::HiRes::time() - ${*$s}{_bk}{advanced} < 1);
@@ -497,21 +499,21 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	my $pl0 = playlist(101, $T + $SEG, 5, 'n') =~ s/#EXTINF:6\.82667/#EXTINF:0/gr;
 	$ROUTE{$N} = [200, $pl0]; plfail($s);
 	t('R6 zero-length segments: no _pl_end', !${*$s}{_pl_end});
-	$ROUTE{$N} = [404, '']; plfail($s);
+	$ROUTE{$N} = [404, '']; fostart($s);
 	t('R6 failover refused, no hang', !${*$s}{_fo} && (grep { /cannot take over/ } @LOG) == 1);
 	alarm 0;
-	my $s2 = stream(ok103 => 1, low => 1, backup_segments => 39); $ROUTE{$N} = [404, '']; plfail($s2);
+	my $s2 = stream(ok103 => 1, low => 1, backup_segments => 39); $ROUTE{$N} = [404, '']; fostart($s2);
 	my @m = split /,/, synth($s2);
 	t('R6 at most 20 chunks made per extension', @m == 20);
 }
 {   # Q1 (review 2) a single failed playlist fetch with audio buffered brings in no backup audio
-	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	t('Q1 one failure, 27 s ahead: failover armed, nothing made', ${*$s}{_fo} && !synth($s));
 	$ROUTE{$N} = [200, playlist(101, $T + $SEG, 5, 'n')]; plfail($s);
 	t('Q1 back at the next fetch: failover over, only normal chunks', !${*$s}{_fo} && !synth($s) && !grep { /Using backup/ } @LOG);
 }
 {   # Q2 (review 2) normal playlist returns with ENDLIST during failover: failover ends, chunks beyond the end dropped
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	t('Q2 made 106,107', synth($s) eq '106,107');
 	$ROUTE{$N} = [200, playlist(100, $T, 5, 'n') . "#EXT-X-ENDLIST\n"]; plfail($s);
 	t('Q2 ended: no failover, chunks beyond 105 dropped', !${*$s}{_fo} && !synth($s) && ${*$s}{_pl_noupdate}
@@ -532,7 +534,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	t("Q3 a good backup playlist fetch clears the failure", !exists ${*$s3}{_bk}{failed_at});
 }
 {   # Q4 (review 2) normal stream comes back renumbered (sequence jumped up): continues at the time reached, not from the window start
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	played_to($s, 105);
 	# new numbering: chunk 1001 starts at T + 3 SEG, so 1005 starts where 108 would (T + 7 SEG)
 	$ROUTE{$N} = [200, playlist(1000, $T + 3 * $SEG, 10, 'n')]; $ROUTE{"https://cdn/live/s/n-$_.ts"} = [200, segdata("N" . ($_ + 1))] for 1000 .. 1009;
@@ -543,7 +545,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 		&& chunk($s, 1003)->{url} eq 'https://cdn/live/s/n-1002.ts' && ${*$s}{_played} == 1002);
 }
 {   # Q5 (review 2) a chunk still being filled from the backup at the switch back falls back to the normal segment
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	my $c = chunk($s, 107); $c->{fetching} = 1;   # backup request in flight
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 6, 'n')]; plfail($s);   # lists 103..108
 	t('Q5 in-flight chunk keeps the backup, with the normal segment as fallback', $c->{synthetic} && $c->{normal});
@@ -553,13 +555,13 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	t('Q5 a late backup answer is ignored', !$s->_backupPending($c));
 }
 {   # V1 (review 3) a failed backup request does not stop chunks made by the failover from trying
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	${*$s}{_bk}{failed_at} = Time::HiRes::time(); ${*$s}{_bk}{seg_ok} = 0; played_to($s, 105); ${*$s}{_adts_key} = '1/3/2';   # seg_ok: the flag of the previous version   # 106 at the head, nothing ahead of it
 	my $c = chunk($s, 106); $s->_backupAttempt($c);
 	t('V1 failover chunk at the head still filled from the backup', $c->{chunkref} && labels(${$c->{chunkref}}) == 320);
 }
 {   # V2 (review 3) normal stream comes back with much lower numbers: renumbered, switch back instead of staying on the backup
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s); played_to($s, 105);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s); played_to($s, 105);
 	# chunk 11 starts at T + 3 SEG, so 15 starts where 108 would
 	$ROUTE{$N} = [200, playlist(10, $T + 3 * $SEG, 10, 'n')]; $ROUTE{"https://cdn/live/s/n-$_.ts"} = [200, segdata("N" . ($_ + 1))] for 10 .. 19;
 	plfail($s);
@@ -569,7 +571,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 }
 for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off by 3 s at the switch back (less than half a segment)
 	my ($shift, $how) = @$v;
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	my $c = chunk($s, 106); my $len0 = $c->{len};
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG + $shift, 6, 'n')]; plfail($s);   # lists 103..108
 	my ($line) = grep { /Switch back/ } @LOG; my ($r) = ($line // '') =~ /starts ([\d.]+) s/;
@@ -590,7 +592,7 @@ for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off 
 	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [597, ''];
 	plfail($s);
 	t('V4 first 597: quick retry as before, no failover', !${*$s}{_fo} && (${*$s}{_pl_failcount} // 0) == 0);
-	$s->_fetchPL($N);
+	$s->_fetchPL($N); ${*$s}{_fo}{since} -= 5; $s->_extendFromBackup;
 	t('V4 second 597 in a row: failure, backup takes over', ${*$s}{_fo} && ${*$s}{_pl_failcount} == 1 && synth($s) eq '106,107');
 	my $s2 = stream(no_backup => 1); $ROUTE{$N} = [597, '']; $s2->_fetchPL($N) for 1 .. 5;
 	t('V4 no backup: 597 always the quick retry (unchanged)', !${*$s2}{_close} && (${*$s2}{_pl_failcount} // 0) == 0);
@@ -598,7 +600,7 @@ for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off 
 
 {   # W1 (review 4) newest normal segment is short (2.5 s of ~6 s): no false renumbering when the playlist comes back
 	my $short = playlist(100, $T, 5, 'n') =~ s/#EXTINF:6.82667, no desc\nn-104.ts/#EXTINF:2.5, no desc\nn-104.ts/r;
-	my $s = stream(ok103 => 1, first => $short); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, first => $short); $ROUTE{$N} = [404, '']; fostart($s);
 	t('W1 failover armed, nothing made (audio buffered)', ${*$s}{_fo} && !synth($s));
 	my @before = map { $_->{chunknum} } @{${*$s}{_chunks}}; my $played = ${*$s}{_played};
 	$ROUTE{$N} = [200, $short]; plfail($s);
@@ -610,7 +612,7 @@ for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off 
 	t('W1 long newest segment (13 s): no renumbering either', !grep({ /changed by/ } @LOG) && !${*$s2}{_fo});
 }
 {   # W2 (review 4) normal playlist comes back with ENDLIST and lists chunks made from the backup: taken from it
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	t('W2 made 106,107', synth($s) eq '106,107');
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 5, 'n') . "#EXT-X-ENDLIST\n"]; plfail($s);   # lists 103..107, ends
 	t('W2 stream ended, 106 and 107 fetched from the normal stream', !${*$s}{_fo} && !synth($s) && ${*$s}{_pl_noupdate}
@@ -626,19 +628,40 @@ for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off 
 	t('W3 AAC in TS with a backup: 10 s timeout', $TIMEOUTS[0] == 10);
 }
 {   # W4 (review 4) overlap at the switch back is dropped also when the chunk ends up filled from the backup
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	my $c = chunk($s, 106);
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 6, 'n')]; plfail($s);   # normal 2 s earlier
 	my $skip = $c->{skip};
 	t('W4 overlap set on 106', !$c->{synthetic} && $skip && $skip > 1.3);
 	$ROUTE{"https://cdn/live/s/n-105.ts"} = [404, '']; ${*$s}{_adts_key} = '1/3/2'; played_to($s, 105);
 	for (1 .. 3) { delete $c->{retry_at}; $s->_fetchChunk($c) }
-	my @l = $c->{chunkref} ? labels(${$c->{chunkref}}) : ();
-	t("W4 filled from the backup with the overlap dropped (" . scalar(@l) . " frames)", @l && abs(@l - (320 - $skip / $FD)) <= 2 && !$c->{skip});
+	my $filled = $c->{chunkref} ? labels(${$c->{chunkref}}) : 0;
+	${*$s}{_pl_refetch} = undef; ${*$s}{_bk}{next_poll} = 9e9; my $buf = ''; $s->sysread($buf, 1 << 20); my @l = labels($buf);
+	t("W4 filled from the backup ($filled frames), the overlap dropped when played (" . scalar(@l) . " frames)",
+		$filled == 320 && abs(@l - (320 - $skip / $FD)) <= 2 && !$c->{skip});
+}
+{   # Y1 (review 6) a single failed playlist fetch, little audio ahead: nothing made from the backup until the retry fails too
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	t('Y1 first failure: failover armed, nothing made yet', ${*$s}{_fo} && !synth($s));
+	my $buf; ${*$s}{_pl_refetch} = 9e9; ${*$s}{_bk}{next_poll} = 9e9; $s->sysread($buf, 1);
+	t('Y1 sysread within the grace period makes nothing', !synth($s));
+	$ROUTE{$N} = [200, playlist(101, $T + $SEG, 5, 'n')]; plfail($s);
+	t('Y1 retry succeeds: failover over, no backup audio at all', !${*$s}{_fo} && !synth($s) && !grep { /Using backup/ } @LOG);
+	my $s2 = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s2); plfail($s2);
+	t('Y1 second failure: chunks made from the backup', synth($s2) eq '106,107');
+}
+{   # Y2 (review 6) junction moves back after the next chunk was already filled from the backup: its overlap is not dropped
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
+	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107)); $c6->{fetching} = 1;
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 6, 'n')]; plfail($s);   # 107 normal with overlap
+	$ROUTE{"https://cdn/live/s/n-106.ts"} = [404, '']; ${*$s}{_adts_key} = '1/3/2';
+	for (1 .. 3) { delete $c7->{retry_at}; $s->_fetchChunk($c7) }   # 107 filled from the backup
+	$s->_backupFailed($c6, 'test');   # 106 falls back to normal: the junction moves to 106
+	t('Y2 107 filled, its overlap undone (106 now carries it): all 320 frames kept', $c7->{chunkref} && labels(${$c7->{chunkref}}) == 320 && !$c7->{skip} && $c6->{skip});
 }
 for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk falls back to the normal stream: the junction moves to it
 	my ($shift, $how) = @$v;
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107)); $c6->{fetching} = 1; my $t6 = $c6->{t};
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG + $shift, 6, 'n')]; plfail($s);   # lists 103..108
 	t("W5 $how: correction set on 107", $shift < 0 ? $c7->{skip} : $c7->{gap});
@@ -652,7 +675,7 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 }
 
 {   # X1 (review 5) a chunk waiting to retry is passed by the next one: both stay backup audio, one switch back after them
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107));
 	$c6->{retry_at} = Time::HiRes::time() + 2; $c7->{chunkref} = \segdata('B'); $c7->{adts} = 1;   # 107 filled before 106
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 6, 'n')]; plfail($s);   # lists 103..108
@@ -660,7 +683,7 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 		$c6->{synthetic} && $c6->{normal} && $c7->{chunkref} && chunk($s, 108) && !chunk($s, 108)->{synthetic} && !${*$s}{_fo});
 }
 {   # X2 (review 5) everything made was filled and the normal playlist ends just there: the junction is checked when the next chunk appears
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	$_->{chunkref} = \segdata('B'), $_->{adts} = 1 for chunk($s, 106), chunk($s, 107);
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 5, 'n')]; plfail($s);   # lists 103..107, normal 2 s earlier
 	t('X2 failover over, junction kept for 108', !${*$s}{_fo} && ${*$s}{_fo_junction} && ${*$s}{_fo_junction}[0] == 108);
@@ -677,13 +700,13 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 	t('X3 a real failure still marks it', defined $bk->{failed_at});
 }
 {   # X4 (review 5) normal stream comes back with its clock 30 s off but the same numbers: no renumbering
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
 	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG + 30, 6, 'n')]; plfail($s);   # lists 103..108
 	t('X4 numbers kept: 106,107 from the normal stream, 108 follows', !grep({ /changed by/ } @LOG) && ${*$s}{_played} == 104
 		&& join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '105,106,107,108' && chunk($s, 106)->{url} eq 'https://cdn/live/s/n-105.ts');
 }
 {   # X5 (review 5) renumbering brings the played position to 0: the playlist is not trimmed like a first playlist
-	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s); played_to($s, 105);
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s); played_to($s, 105);
 	$ROUTE{"https://cdn/live/s/n-$_.ts"} = [200, segdata("N" . ($_ + 1))] for 0 .. 9;
 	$ROUTE{$N} = [200, playlist(0, $T + 5 * $SEG, 10, 'n')]; plfail($s);   # 1..10; 3 starts where 108 would
 	t('X5 renumbered by -105, all of 1..10 kept', grep({ /changed by -105/ } @LOG) && ${*$s}{_played} == 0
