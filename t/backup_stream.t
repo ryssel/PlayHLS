@@ -416,7 +416,7 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	my $s = stream(ok103 => 1); delete ${*$s}{_pl_end}; $ROUTE{$N} = [404, ''];
 	plfail($s) for 1 .. 11;
 	t('F6 no timing: refused with one warn, closed after 10 like 2.13.0',
-		${*$s}{_close} && !${*$s}{_fo} && (grep { /cannot take over: no timing/ } @LOG) == 1);
+		${*$s}{_close} && !${*$s}{_fo} && (grep { /cannot take over: no usable timing/ } @LOG) == 1);
 }
 {   # F7 no backup known: unchanged, closes after PL_MAX_RETRIES
 	my $s = stream(no_backup => 1); $ROUTE{$N} = [404, ''];
@@ -441,6 +441,63 @@ sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{syntheti
 	t('F9 extension waits for the backup playlist', ${*$s}{_fo} && !synth($s) && @pending == 1);
 	$s->close; my $weak = $s; Scalar::Util::weaken($weak); undef $s; @pending = ();
 	t('F9 stream object freed after close', !defined $weak);
+}
+{   # R1 (review) normal playlist hangs: short timeouts, and sysread keeps making chunks from the backup meanwhile
+	my $s = stream(ok103 => 1, backup_segments => 8); my (%to, @pending);
+	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
+		my %a = @_[0 .. $#_ - 1]; $to{$a{GET}} = $a{timeout};
+		if ($a{GET} eq $N && $main::HANG) { push @pending, $_[-1]; return bless [], 'Guard' } $real->(@_) } };
+	$ROUTE{$N} = [404, '']; plfail($s);
+	t('R1 first failing fetch: timeout 10 s (backup known)', ($to{$N} // 0) == 10);
+	local $main::HANG = 1; plfail($s);   # this request never answers
+	t('R1 retry while failing over: timeout 5 s, request pending', ($to{$N} // 0) == 5 && @pending == 1);
+	backup_grows($s, 9); ${*$s}{_bk}{next_poll} = 9e9; my $buf; $s->sysread($buf, 1);
+	t('R1 sysread extends from the backup while the playlist hangs', synth($s) =~ /,108$/);
+	my $s2 = stream(ok103 => 1); %to = (); $main::HANG = 0; $ROUTE{$N} = [200, playlist(100, $T, 5, 'n')]; plfail($s2);
+	t('R1 backup known, not failing over: playlist timeout 10 s', ($to{$N} // 0) == 10);
+	my $s3 = stream(no_backup => 1); %to = (); plfail($s3);
+	t('R1 no backup: playlist timeout unchanged (30 s)', ($to{$N} // 0) == 30);
+}
+{   # R2 (review) failover makes no chunks (backup on another clock): closes after 30 s without progress
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, ''];
+	$ROUTE{$B} = [200, playlist(50, $T - 3600, 8, 'b')];   # backup timeline an hour behind: never covers the next chunk
+	plfail($s) for 1 .. 11;
+	t('R2 nothing made yet, within 30 s: still open', !${*$s}{_close} && !synth($s));
+	${*$s}{_fo}{progress} = Time::HiRes::time() - 31; plfail($s);
+	t('R2 no progress for 30 s: closed although the backup playlist advances', ${*$s}{_close});
+}
+{   # R3 (review) normal playlist returns empty during failover: chunks are still made from the backup
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	$ROUTE{$N} = [200, "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:120\n"]; plfail($s);
+	t('R3 empty playlist: _pl_end kept, still failing over', ${*$s}{_pl_end} && ${*$s}{_fo});
+	delete ${*$s}{_pl_end};   # also without it (e.g. a playlist without PDT)
+	backup_grows($s, 9); $ROUTE{$N} = [404, '']; plfail($s);
+	t('R3 without _pl_end: continues from the last chunk made', synth($s) eq '106,107,108');
+}
+{   # R4 (review) a behind normal playlist does not move the time of chunks made from the backup
+	my $s2 = stream(ok103 => 1, backup_segments => 9); $ROUTE{$N} = [404, '']; plfail($s2);
+	my $c2 = chunk($s2, 107); my $t0 = $c2->{t} += 0.4;
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG, 5, 'n')]; plfail($s2);   # newest 107 < 108 needed: behind
+	t('R4 behind playlist listing 107: still synthetic, time unchanged', ${*$s2}{_fo} && $c2->{synthetic} && near($s2->_chunkTime($c2), $t0));
+}
+{   # R5 (review) backup media sequence restarts lower: still counts as advancing
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; plfail($s);
+	${*$s}{_bk}{advanced} = Time::HiRes::time() - 40;
+	$ROUTE{$B} = [200, playlist(1, $T + 60, 3, 'b')]; delete ${*$s}{_bk}{fetched}; plfail($s);
+	t('R5 lower sequence (encoder restart) refreshes liveness', Time::HiRes::time() - ${*$s}{_bk}{advanced} < 1);
+}
+{   # R6 (review) EXTINF 0: no failover, and no endless loop
+	local $SIG{ALRM} = sub { die "R6 endless loop\n" }; alarm 10;
+	my $s = stream(ok103 => 1, backup_segments => 8);
+	my $pl0 = playlist(101, $T + $SEG, 5, 'n') =~ s/#EXTINF:6\.82667/#EXTINF:0/gr;
+	$ROUTE{$N} = [200, $pl0]; plfail($s);
+	t('R6 zero-length segments: no _pl_end', !${*$s}{_pl_end});
+	$ROUTE{$N} = [404, '']; plfail($s);
+	t('R6 failover refused, no hang', !${*$s}{_fo} && (grep { /cannot take over/ } @LOG) == 1);
+	alarm 0;
+	my $s2 = stream(ok103 => 1, backup_segments => 39); $ROUTE{$N} = [404, '']; plfail($s2);
+	my @m = split /,/, synth($s2);
+	t('R6 at most 20 chunks made per extension', @m == 20);
 }
 
 # ---------------------------------------------------------------- master playlist

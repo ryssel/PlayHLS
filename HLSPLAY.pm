@@ -65,6 +65,10 @@ use constant BACKUP_MAX_WAIT      => 20; # and at most this long
 # and the normal playlist is retried every PL_RETRY_DELAY. The stream is closed only if the backup fails too.
 use constant FAILOVER_MAX_FAILS   => 3;  # chunks in a row the backup could not fill before it counts as failed too
 use constant FAILOVER_WARN_EVERY  => 20; # while the backup plays, log the normal playlist retry at warn only every n-th time
+use constant FAILOVER_EXTEND      => 2;  # secs between extensions of the chunk list from the backup (from sysread)
+use constant FAILOVER_MAX_MAKE    => 20; # chunks made from the backup in one extension at most
+use constant PL_BACKUP_TIMEOUT    => 10; # HTTP timeout of the live playlist when a backup is known, so a hanging request
+use constant PL_FAILOVER_TIMEOUT  => 5;  # hands over to the backup in time; shorter still while the backup plays
 use constant BACKUP_RETRY_DELAY   => 2;  # secs between attempts while the backup does not cover the segment yet
 use constant BACKUP_CACHE_SIZE    => 6;  # backup segments kept (parsed) for reuse by neighbouring missing segments
 use constant TL_DRIFT             => 1e-4; # allowed drift of media time against PDT wall clock (100 ppm), see _tlObserve
@@ -358,7 +362,8 @@ sub _fetchPL {
 	${*$self}{'_pl_hlsfetch'} = http_request (	GET => $url,
 					headers => { 'User-Agent' => $useragentstring, 'Cache-Control' => 'no-cache', 'Pragma' => 'no-cache' } ,
 					
-					timeout => HTTP_GET_TIMEOUT,
+					timeout => (${*$self}{'_bk'} && !${*$self}{'_pl_noupdate'})
+					           ? (${*$self}{'_fo'} ? PL_FAILOVER_TIMEOUT : PL_BACKUP_TIMEOUT) : HTTP_GET_TIMEOUT,
 					cookie_jar => ${*$self}{'_cookies'},
 
 					sub {
@@ -459,13 +464,15 @@ sub _parsePL {
 		$_->{'t'} = _tlTime(${*$self}{'_tl'}, $_->{'chunknum'}) for @chunks;
 
 		# where the stream continues after this playlist, in case the backup stream has to carry it
-		my $lastseg = $pl->{'segments'}[-1];
-		my $lastt   = $lastseg && _tlTime(${*$self}{'_tl'}, $lastseg->{'chunknum'});
-		if (defined $lastt) {
-			${*$self}{'_pl_end'} = { 'chunknum' => $lastseg->{'chunknum'} + 1, 't' => $lastt + $lastseg->{'len'},
-			                         'len' => $pl->{'duration'} / scalar @{$pl->{'segments'}} };
-		} else {
-			delete ${*$self}{'_pl_end'};
+		# (an empty playlist says nothing new; segment lengths must be positive, or chunks could not be spaced)
+		if (my $lastseg = $pl->{'segments'}[-1]) {
+			my $lastt = _tlTime(${*$self}{'_tl'}, $lastseg->{'chunknum'});
+			my $len   = $pl->{'duration'} / scalar @{$pl->{'segments'}};
+			if (defined $lastt && $len > 0 && $lastseg->{'len'} > 0) {
+				${*$self}{'_pl_end'} = { 'chunknum' => $lastseg->{'chunknum'} + 1, 't' => $lastt + $lastseg->{'len'}, 'len' => $len };
+			} else {
+				delete ${*$self}{'_pl_end'};
+			}
 		}
 
 		$self->_failoverCheck($pl) if ${*$self}{'_fo'};
@@ -917,6 +924,8 @@ sub _backupPending {
 # Start time of a chunk on this stream's timeline: from the latest playlist if it is still there
 sub _chunkTime {
 	my ($self, $chunk) = @_;
+	# chunks made from the backup keep the time they were made with, so neighbouring ones join exactly
+	return $chunk->{'t'} if $chunk->{'synthetic'};
 	my $t = _tlTime(${*$self}{'_tl'}, $chunk->{'chunknum'});
 	return defined $t ? $t : $chunk->{'t'};
 }
@@ -1039,7 +1048,7 @@ sub _assembleBackup {
 	delete $chunk->{'fetching'};
 	$chunk->{'adts'}     = 1;  # already ADTS - sysread must not parse it as MPEG-TS
 	$chunk->{'chunkref'} = $data;
-	${*$self}{'_fo'}{'fails'} = 0 if $chunk->{'synthetic'} && ${*$self}{'_fo'};
+	@{${*$self}{'_fo'}}{'fails', 'progress'} = (0, Time::HiRes::time()) if $chunk->{'synthetic'} && ${*$self}{'_fo'};
 }
 
 # Audio format (ADTS profile/sampling/channels) of this stream: remembered from sysread, or taken from a fetched chunk
@@ -1089,13 +1098,14 @@ sub _playlistFailover {
 
 	if (!${*$self}{'_fo'}) {
 		my $why = ${*$self}{'_hls_transport'} ne 'MPEG2TS-ADTS' ? 'the stream is not AAC in MPEG-TS'
-			: !${*$self}{'_pl_end'} ? 'no timing (EXT-X-PROGRAM-DATE-TIME) in the normal playlist'
+			: !${*$self}{'_pl_end'} ? 'no usable timing (EXT-X-PROGRAM-DATE-TIME, segment lengths) in the normal playlist'
 			: undef;
 		if ($why) {
 			$log->warn("Normal playlist failed ($err) - the backup stream cannot take over: $why") unless ${*$self}{'_fo_refused'}++;
 			return 0;
 		}
-		${*$self}{'_fo'} = { 'since' => Time::HiRes::time(), 'made' => 0, 'fails' => 0 };
+		my $now = Time::HiRes::time();
+		${*$self}{'_fo'} = { 'since' => $now, 'progress' => $now, 'made' => 0, 'fails' => 0, 'len' => ${*$self}{'_pl_end'}{'len'} };
 		$log->warn("Normal playlist failed ($err) - continuing from the backup stream $bk->{url}");
 	}
 
@@ -1107,21 +1117,31 @@ sub _backupAlive {
 	my $self = shift;
 	my ($bk, $fo) = (${*$self}{'_bk'}, ${*$self}{'_fo'});
 	return 0 unless $bk && $fo && $bk->{'advanced'} && $fo->{'fails'} < FAILOVER_MAX_FAILS;
-	return (Time::HiRes::time() - $bk->{'advanced'} < PL_MAX_RETRIES * PL_RETRY_DELAY) ? 1 : 0;
+	# the backup playlist advances, and chunks are being made or filled from it
+	my $now = Time::HiRes::time();
+	return ($now - $bk->{'advanced'} < PL_MAX_RETRIES * PL_RETRY_DELAY
+	        && $now - $fo->{'progress'} < PL_MAX_RETRIES * PL_RETRY_DELAY) ? 1 : 0;
 }
 
 # Number and start time of the chunk that follows everything known (playlist, chunk list, played), and the length to use
+# The candidates: end of the latest timed normal playlist, the last chunk in the list, the last chunk made.
 sub _nextChunk {
 	my $self = shift;
-	my $end = ${*$self}{'_pl_end'} or return;
-	my ($num, $t, $len) = @$end{'chunknum', 't', 'len'};
-
-	my $last = ${*$self}{'_chunks'}[-1];
-	if ($last && $last->{'chunknum'} >= $num) {
-		my $lt = $self->_chunkTime($last);
-		return unless defined $lt;
-		($num, $t) = ($last->{'chunknum'} + 1, $lt + $last->{'len'});
+	my $fo  = ${*$self}{'_fo'} or return;
+	my $len = $fo->{'len'};
+	my ($num, $t);
+	if (my $end = ${*$self}{'_pl_end'}) {
+		($num, $t) = @$end{'chunknum', 't'};
 	}
+	my $last = ${*$self}{'_chunks'}[-1];
+	if ($last && (!defined $num || $last->{'chunknum'} >= $num)) {
+		my $lt = $self->_chunkTime($last);
+		($num, $t) = ($last->{'chunknum'} + 1, $lt + $last->{'len'}) if defined $lt;
+	}
+	if ($fo->{'next'} && (!defined $num || $fo->{'next'}[0] > $num)) {
+		($num, $t) = @{$fo->{'next'}};
+	}
+	return unless defined $num && $len > 0;
 	while ($num <= ${*$self}{'_played'}) {   # everything made so far has been played already
 		$num++;
 		$t += $len;
@@ -1150,13 +1170,15 @@ sub _extendFromBackup {
 		return unless defined $cover;
 
 		my @new;
-		while ($t + $len - 0.05 <= $cover) {
+		while ($t + $len - 0.05 <= $cover && @new < FAILOVER_MAX_MAKE) {
 			push @new, { 'chunknum' => $num++, 'len' => $len, 't' => $t, 'backup' => 1, 'synthetic' => 1, 'bk_tries' => 0 };
 			$t += $len;
 		}
 		return unless @new;
 		push @{${*$self}{'_chunks'}}, @new;
 		$fo->{'made'} += @new;
+		$fo->{'next'} = [ $num, $t ];
+		$fo->{'progress'} = Time::HiRes::time();
 		$log->is_info && $log->info("Made chunk(s) [" . join(",", map { $_->{'chunknum'} } @new) . "] from the backup stream");
 	});
 }
@@ -1228,7 +1250,8 @@ sub _withBackupPL {
 				$bk->{'segs'}    = $pl->{'segments'};
 				$bk->{'fetched'} = Time::HiRes::time();
 				my $newest = @{$pl->{'segments'}} ? $pl->{'segments'}[-1]{'chunknum'} : undef;
-				if (defined $newest && (!defined $bk->{'newest'} || $newest > $bk->{'newest'})) {
+				# a lower number than before: the backup encoder restarted its media sequence, which is life too
+				if (defined $newest && (!defined $bk->{'newest'} || $newest != $bk->{'newest'})) {
 					$bk->{'newest'}   = $newest;
 					$bk->{'advanced'} = $bk->{'fetched'};   # the backup stream is alive
 				}
@@ -1507,6 +1530,14 @@ sub sysread {
 	# refetch playlist if not a fixed list
 	if (${*$self}{'_pl_refetch'} && ( time() > ${*$self}{'_pl_refetch'}) ) {
 		$self->_fetchPL(${*$self}{'_pl_url'});
+	}
+
+	# while the backup carries playback, keep making chunks from it, also while a playlist request hangs
+	if ((my $fo = ${*$self}{'_fo'}) && ${*$self}{'_bk'}) {
+		if (Time::HiRes::time() >= ($fo->{'next_extend'} // 0)) {
+			$fo->{'next_extend'} = Time::HiRes::time() + FAILOVER_EXTEND;
+			$self->_extendFromBackup;
+		}
 	}
 
 	# keep the backup stream's timeline up to date, so it is precise when it is needed
