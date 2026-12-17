@@ -17,6 +17,7 @@ require $ARGV[1];
 package main;
 my $C = 'Plugins::PlayHLS::HLSPLAY';
 
+our @LOG; sub L::warn { push @main::LOG, "W $_[1]"; 0 } sub L::error { push @main::LOG, "E $_[1]"; 0 }
 my ($ok, $fail) = (0, 0);
 sub t { my ($n, $c) = @_; if ($c) { $ok++; print "ok   $n\n" } else { $fail++; print "FAIL $n\n" } }
 sub near { abs($_[0] - $_[1]) < ($_[2] // 1e-6) }
@@ -139,17 +140,17 @@ sub stream {
 	my %o = @_;
 	%ROUTE = (); @GETS = ();
 	# normal: seq 100, chunks 101..105 at T + i*SEG; backup: seq 50, starts 2 s earlier (whole-second PDT)
-	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [200, segdata("N" . (101 + $_))] for 0 .. 4;
-	$ROUTE{"https://cdn/live/s/n-102.ts"} = [404, ''];
+	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [200, segdata("N" . (101 + $_))] for 0 .. 39;
+	$ROUTE{"https://cdn/live/s/n-102.ts"} = [404, ''] unless $o{ok103};
 	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [404, ''] for $o{normal_404} ? (0 .. 4) : ();
 	my $bn = $o{backup_segments} // 6;
 	$ROUTE{$B} = [200, playlist(50, $T - 2, $bn, 'b')] unless $o{no_backup_pl};
-	$ROUTE{"https://cdn/live/s-b/b-" . (50 + $_) . ".ts"} = [200, segdata("B" . (51 + $_))] for 0 .. 5;
+	$ROUTE{"https://cdn/live/s-b/b-" . (50 + $_) . ".ts"} = [200, segdata("B" . (51 + $_))] for 0 .. 39;
 	$C->setBackupUrl("hlsplays://cdn/live/s/pl.m3u8|", $o{no_backup} ? undef : "hlsplays://cdn/live/s-b/pl.m3u8|");
 
 	my $s = IO::Handle->new; bless $s, $C;
 	${*$s}{_chunks} = []; ${*$s}{_played} = 0; ${*$s}{_pl_noupdate} = 0; ${*$s}{_media_sequence_no} = 0;
-	${*$s}{song} = bless {}, 'Song'; ${*$s}{_tl} = {}; ${*$s}{_hls_transport} = $o{transport} // 'MPEG2TS-ADTS';
+	${*$s}{song} = bless {}, 'Song'; ${*$s}{_tl} = {}; ${*$s}{_hls_transport} = $o{transport} // 'MPEG2TS-ADTS'; @LOG = ();
 	if (my $bu = $C->backupUrlFor($N)) {
 		${*$s}{_bk} = { url => $bu, tl => {}, segs => [], cache => {}, cacheq => [], waiters => [], next_poll => 9e9 };
 	}
@@ -197,10 +198,15 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	$c->{bk_deadline} = time + 1; delete $c->{retry_at}; $s->_backupAttempt($c);   # no time for another retry
 	t('S4 skipped when no time is left', !chunk($s, 103) && !${*$s}{_close});
 }
-{   # 4a missing chunk with no audio ahead of it: skipped at once, the backup is not even asked
-	my $s = stream(at_head => 1); my $c = chunk($s, 103); @GETS = ();
+{   # 4a missing chunk with no audio ahead of it: the backup is still tried, with a short deadline (2.14.0)
+	my $s = stream(at_head => 1); my $c = chunk($s, 103); my %to;
+	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
+		my %a = @_[0 .. $#_ - 1]; $to{$a{GET}} = $a{timeout}; $real->(@_) } };
+	${*$s}{_adts_key} = '1/3/2';   # format known from earlier chunks
 	fail3($s, $c);
-	t('S4a nothing buffered ahead: skipped at once like 2.12.1', !chunk($s, 103) && !grep { /cdn\/live\/s-b/ } @GETS);
+	t('S4a nothing buffered ahead: waits BACKUP_EMPTY_WAIT (3 s) for the backup', near($c->{bk_deadline} - Time::HiRes::time(), 3, 0.5));
+	t('S4a nothing buffered ahead: filled from the backup instead of skipped', chunk($s, 103) && labels(${$c->{chunkref} // \''}) == 320);
+	t('S4a backup requests capped by the short deadline', $to{$B} && $to{$B} <= 3);
 }
 {   # 4b deadline follows the audio buffered ahead; the head chunk never waits past it
 	my $s = stream(no_backup_pl => 1); my $c = chunk($s, 105);
@@ -223,7 +229,7 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	delete $b->{chunkref}; $b->{fetching} = 1;            # 104 still on its way
 	delete @$c{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
 	$s->_fetchChunk($c); fail3($s, $c);
-	t('S4d only 0.68 s really ahead (played part and missing 104 not counted): skipped at once', !chunk($s, 105));
+	t('S4d only 0.68 s really ahead (played part and missing 104 not counted): short deadline (3 s)', near($c->{bk_deadline} - Time::HiRes::time(), 3, 0.5));
 	my $s2 = stream(at_head => 1); my ($a2, $c2) = map { chunk($s2, $_) } 103, 105;
 	$a2->{chunkref} = \('x' x 1000); $a2->{nextpos} = 900;
 	delete @$c2{qw(chunkref failcount)}; $ROUTE{"https://cdn/live/s/n-104.ts"} = [404, ''];
@@ -330,6 +336,111 @@ sub fail3 { my ($s, $c) = @_; for (2 .. 3) { delete $c->{retry_at}; $s->_fetchCh
 	my $s = stream(); ${*$s}{_bk}{next_poll} = 0; ${*$s}{_pl_refetch} = undef; @GETS = ();
 	my $buf; $s->sysread($buf, 10);
 	t('S10 sysread polls backup playlist', (grep { $_ eq $B } @GETS) == 1 && ${*$s}{_bk}{tl}{n} == 1 && ${*$s}{_bk}{next_poll} > time);
+}
+
+# ---------------------------------------------------------------- playlist failover (2.14.0)
+# The normal media playlist fails; the backup stream carries playback with chunks made from its segments.
+sub plfail { my $s = shift; $s->_fetchPL($N); ${*$s}{_pl_refetch} = undef }        # one failed (or good) playlist fetch
+sub backup_grows { my ($s, $n) = @_; $ROUTE{$B} = [200, playlist(50, $T - 2, $n, 'b')]; delete ${*$s}{_bk}{fetched} }
+our @PLAYED;
+sub drain { my ($s, $keep) = @_; my $out = '';   # play everything there is, except the last $keep chunks
+	for (1 .. 500) { my $ch = ${*$s}{_chunks}; last if @$ch <= ($keep // 0) || ${*$s}{_close};
+		my $head = $ch->[0]; my $buf = ''; my $n = $s->sysread($buf, 1 << 20);
+		$out .= $buf if $n; push @PLAYED, $head->{chunknum} if !grep { $_ == $head } @$ch; ${*$s}{_pl_refetch} = undef }
+	return $out }
+sub synth { my $s = shift; join ',', map { $_->{chunknum} } grep { $_->{synthetic} } @{${*$s}{_chunks}} }
+
+{   # F1 first playlist failure: chunks after the playlist are made from the backup as far as it covers
+	my $s = stream(ok103 => 1, backup_segments => 8); delete chunk($s, 103)->{$_} for qw(failcount retry_at); $s->_fetchChunk(chunk($s, 103));
+	$ROUTE{$N} = [404, '']; plfail($s);
+	t('F1 failover started, warn logged once', ${*$s}{_fo} && (grep { /continuing from the backup stream/ } @LOG) == 1);
+	t('F1 chunks 106, 107 made (backup covers to T+52.6, 108 would end at T+54.6)', synth($s) eq '106,107');
+	t('F1 not closed, retry scheduled', !${*$s}{_close} && ${*$s}{_pl_failcount} == 1);
+	@PLAYED = (); my $out = drain($s); my @l = labels($out);
+	t('F1 played 102..107 without skips', "@PLAYED" eq '102 103 104 105 106 107' && !grep { /^E/ } @LOG);
+	my $i = 0; $i++ while $i < @l && $l[$i] ne 'N105:319';
+	t('F1 backup audio follows N105 at the right place (B56:94 = 2.0 s into B56)', $l[$i + 1] eq 'B56:94' && $l[-1] eq 'B58:93');
+	my $gaps = 0; for my $k ($i + 2 .. $#l) { my ($pa, $pf) = $l[$k - 1] =~ /B(\d+):(\d+)/; my ($ca, $cf) = $l[$k] =~ /B(\d+):(\d+)/;
+		$gaps++ unless ($ca == $pa && $cf == $pf + 1) || ($ca == $pa + 1 && $cf == 0 && $pf == 319) }
+	t('F1 chunks made from the backup join without gap or overlap', $gaps == 0 && @l - $i - 1 == 640);
+	t('F1 only the first backup segment logged at warn', (grep { /Using backup stream/ } @LOG) == 1);
+}
+{   # F2 80 s outage (12 failed fetches, more than PL_MAX_RETRIES): backup carries it, then a smooth switch back
+	my $s = stream(ok103 => 1, backup_segments => 8); delete chunk($s, 103)->{$_} for qw(failcount retry_at); $s->_fetchChunk(chunk($s, 103));
+	$ROUTE{$N} = [404, '']; @PLAYED = (); my $out = '';
+	for my $k (0 .. 11) {   # every ~6.8 s: the backup gets a segment, the normal playlist fails again, the player plays on
+		backup_grows($s, 8 + $k) if $k; plfail($s); $out .= drain($s, 2);
+	}
+	t('F2 still open after 12 failed playlist fetches', !${*$s}{_close} && ${*$s}{_pl_failcount} == 12);
+	backup_grows($s, 20); plfail($s);   # one more chunk made, not fetched yet when the normal playlist returns
+	my @left = map { $_->{chunknum} . ($_->{chunkref} ? '' : '(unfetched)') } @{${*$s}{_chunks}};
+	# normal playlist is back: seq 110 -> chunks 111..120
+	$ROUTE{$N} = [200, playlist(110, $T + 10 * $SEG, 10, 'n')]; plfail($s);
+	my @after = @{${*$s}{_chunks}};
+	t("F2 back: failover over, unfetched chunk of [@left] from the normal stream again, fetched ones kept",
+		!${*$s}{_fo} && !grep { $_->{synthetic} && !$_->{chunkref} } @after);
+	my ($backlog) = grep { /Normal playlist is back/ } @LOG;
+	t("F2 back: logged ($backlog)", $backlog =~ /14 segment\(s\) were made from the backup stream, 1 taken from the normal/);
+	t('F2 back: newer chunks appended', $after[-1]{chunknum} == 120 && !grep { $_->{url} && $_->{url} =~ /s-b/ } @after);
+	$out .= drain($s); my @l = labels($out);
+	my %seen; my @seq = grep { !$seen{$_}++ } map { /^(\w)(\d+)/ ? ($1 eq 'N' ? $2 : "b") : () } @l;
+	t('F2 no segment skipped, all played in order', "@PLAYED" eq join(' ', 102 .. 120) && !grep { /^E/ } @LOG);
+	my $sw = 0; $sw++ while $sw < $#l && $l[$sw + 1] !~ /^N11[0-9]/;
+	my $first = $l[$sw + 1]; my ($fn) = $first =~ /^N(\d+)/;
+	t("F2 switch back at the right place ($l[$sw] -> $first)", $first eq "N$fn:0" && $l[$sw] eq 'B' . ($fn - 50) . ':93');
+}
+{   # F3 normal and backup both down: closed after PL_MAX_RETRIES, as without a backup
+	my $s = stream(ok103 => 1, no_backup_pl => 1); $ROUTE{$N} = [404, ''];
+	plfail($s) for 1 .. 10;
+	t('F3 open during the first 10 failures', !${*$s}{_close} && ${*$s}{_fo});
+	plfail($s);
+	t('F3 closed at the 11th, with reason', ${*$s}{_close} && (grep { /Closing stream.*backup stream failed too/ } @LOG) == 1);
+}
+{   # F4 backup playlist answers but stops advancing: closed once it has been still for 30 s
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, ''];
+	plfail($s) for 1 .. 12;
+	t('F4 backup advancing: open after 12 failures', !${*$s}{_close});
+	${*$s}{_bk}{advanced} = Time::HiRes::time() - 31; delete ${*$s}{_bk}{fetched};
+	plfail($s);
+	t('F4 backup still for > 30 s: closed', ${*$s}{_close});
+}
+{   # F5 backup segments cannot be used: after FAILOVER_MAX_FAILS chunks in a row it counts as failed
+	my $s = stream(ok103 => 1, backup_segments => 20); $ROUTE{$N} = [404, ''];
+	$ROUTE{"https://cdn/live/s-b/b-" . (50 + $_) . ".ts"} = [404, ''] for 5 .. 39;
+	plfail($s) for 1 .. 10; drain($s);
+	t('F5 three chunks from the backup failed', ${*$s}{_fo}{fails} >= 3);
+	plfail($s);
+	t('F5 closed at the 11th failure', ${*$s}{_close});
+}
+{   # F6 no timing in the normal playlist: refused once, closes after 10 as before
+	my $s = stream(ok103 => 1); delete ${*$s}{_pl_end}; $ROUTE{$N} = [404, ''];
+	plfail($s) for 1 .. 11;
+	t('F6 no timing: refused with one warn, closed after 10 like 2.13.0',
+		${*$s}{_close} && !${*$s}{_fo} && (grep { /cannot take over: no timing/ } @LOG) == 1);
+}
+{   # F7 no backup known: unchanged, closes after PL_MAX_RETRIES
+	my $s = stream(no_backup => 1); $ROUTE{$N} = [404, ''];
+	plfail($s) for 1 .. 10; my $open = !${*$s}{_close}; plfail($s);
+	t('F7 no backup: 10 retries then closed, no failover messages', $open && ${*$s}{_close} && !grep { /backup/ } @LOG);
+}
+{   # F8 normal playlist answers again but is behind: the backup keeps going until it catches up
+	my $s = stream(ok103 => 1, backup_segments => 8); $ROUTE{$N} = [404, ''];
+	plfail($s); t('F8 made 106,107', synth($s) eq '106,107');
+	$ROUTE{$N} = [200, playlist(101, $T + $SEG, 5, 'n')];   # still ends at 106
+	backup_grows($s, 9); plfail($s);
+	t('F8 behind (newest 106 < 107): still on backup, extended to 108', ${*$s}{_fo} && synth($s) eq '106,107,108');
+	$ROUTE{$N} = [200, playlist(104, $T + 4 * $SEG, 5, 'n')]; plfail($s);   # 105..109
+	t('F8 caught up: unfetched 106..108 taken from the normal stream, 109 appended',
+		!${*$s}{_fo} && !synth($s) && join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) =~ /106,107,108,109$/);
+}
+{   # F9 failover state is dropped on close; a late backup answer does nothing
+	my $s = stream(ok103 => 1, backup_segments => 8); my @pending;
+	local *Plugins::PlayHLS::HLSPLAY::http_request = do { my $real = \&Plugins::PlayHLS::HLSPLAY::http_request; sub {
+		my %a = @_[0 .. $#_ - 1]; if ($a{GET} eq $B) { push @pending, $_[-1]; return bless [], 'Guard' } $real->(@_) } };
+	$ROUTE{$N} = [404, '']; plfail($s);
+	t('F9 extension waits for the backup playlist', ${*$s}{_fo} && !synth($s) && @pending == 1);
+	$s->close; my $weak = $s; Scalar::Util::weaken($weak); undef $s; @pending = ();
+	t('F9 stream object freed after close', !defined $weak);
 }
 
 # ---------------------------------------------------------------- master playlist

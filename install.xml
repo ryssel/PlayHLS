@@ -5,7 +5,7 @@
 	<module>Plugins::PlayHLS::Plugin</module>
 	<importmodule>Plugins::PlayHLS::IMPORTER</importmodule>	
 	<playerMenu>RADIO</playerMenu>
-	<version>2.13.0</version>
+	<version>2.14.0</version>
 	<description>PLUGIN_PLAYHLS_DESC</description>
 	<creator>bpa (live retry patch: ryssel)</creator>
 	<defaultState>enabled</defaultState>
