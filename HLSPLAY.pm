@@ -372,8 +372,11 @@ sub _fetchPL {
 							my ($body, $hdr) = @_;
 							if ($hdr->{'Status'} eq '200') {
 								${*$self}{'_pl_failcount'} = 0;
+								${*$self}{'_pl_597'} = 0;
 								_parsePL($body, $hdr, $self, $url, $start, $old_refetch);
-							} elsif ( $hdr->{'Status'} == 597 ) {   # Error try again quickly  - 597 is broken pipe - faked error due to HTTP 1.1. 
+							} elsif ( $hdr->{'Status'} == 597   # Error try again quickly  - 597 is broken pipe - faked error due to HTTP 1.1.
+							          # but with a backup known on a live stream, a second 597 in a row (body stalled or cut) counts as a failure
+							          && !(${*$self}{'_bk'} && !${*$self}{'_pl_noupdate'} && ++${*$self}{'_pl_597'} > 1) ) {
                                     $log->error("Error -  Fetch HLS error HTTP status = ". $hdr->{'Status'} . " Reason: ". $hdr->{'Reason'});
                             		${*$self}{'_pl_refetch'} = time() + 0.5;
                                     ${*$self}{'_pl_url'}     = $url;
@@ -480,10 +483,15 @@ sub _parsePL {
 	}
 	delete ${*$self}{'_fo_refused'};
 	if (${*$self}{'_fo'}) {
-		$self->_failoverCheck($pl);
-		# the normal stream renumbered its segments: continue at the time the backup has reached
-		if (defined(my $cut = delete ${*$self}{'_fo_cut'})) {
-			@chunks = grep { defined $_->{'t'} && $_->{'t'} >= $cut } @chunks;
+		# our chunks were renumbered to the normal stream's new numbering: pick its new chunks again
+		if ($self->_failoverCheck($pl)) {
+			@chunks = map { { 'url' => $_->{'url'}, 'chunknum' => $_->{'chunknum'}, 'len' => $_->{'len'},
+			                  't' => _tlTime(${*$self}{'_tl'}, $_->{'chunknum'}) } }
+			          grep { $_->{'chunknum'} > ${*$self}{'_played'} } @{$pl->{'segments'}};
+		}
+		# the first normal chunk after the backup starts a little early: drop the overlap when it is played
+		if (my $skip = delete ${*$self}{'_fo_skip'}) {
+			$_->{'skip'} = $skip->[1] for grep { $_->{'chunknum'} == $skip->[0] } @chunks;
 		}
 	}
 
@@ -905,7 +913,8 @@ sub _useBackup {
 # That is what is left of the chunk being played, plus the chunks after it that are here or are themselves
 # being filled from the backup. Playback cannot pass a chunk that is simply still missing.
 # With little or nothing buffered it is still given BACKUP_EMPTY_WAIT: a short stall rather than a lost segment.
-# But not when the backup failed on its last request: then undef (no time), and the chunk is skipped at once.
+# But not for a missing normal segment when the backup's last request failed (within a minute): then undef
+# (no time), and the chunk is skipped at once.
 #
 sub _backupDeadline {
 	my ($self, $chunk) = @_;
@@ -924,8 +933,10 @@ sub _backupDeadline {
 	my $wait = $ahead - 2;
 	if ($wait < BACKUP_EMPTY_WAIT) {
 		# a stall for the backup is only worth it while the backup works
+		# (chunks made by the failover have no normal segment to fall back on, so they always try)
 		my $bk = ${*$self}{'_bk'};
-		return if $bk && ((defined $bk->{'pl_ok'} && !$bk->{'pl_ok'}) || (defined $bk->{'seg_ok'} && !$bk->{'seg_ok'}));
+		return if $bk && !$chunk->{'synthetic'} && defined $bk->{'failed_at'}
+			&& Time::HiRes::time() - $bk->{'failed_at'} < BACKUP_POLL_INTERVAL;
 		$wait = BACKUP_EMPTY_WAIT;
 	}
 	$wait = BACKUP_MAX_WAIT if $wait > BACKUP_MAX_WAIT;
@@ -1020,7 +1031,7 @@ sub _fetchBackupSegments {
 		}
 		$self->_backupRequest($url, $chunk->{'bk_deadline'}, sub {
 			my ($body, $hdr) = @_;
-			$bk->{'seg_ok'} = ($hdr->{'Status'} =~ /^20[01234]$/) ? 1 : 0;
+			if ($hdr->{'Status'} =~ /^20[01234]$/) { delete $bk->{'failed_at'} } else { $bk->{'failed_at'} = Time::HiRes::time() }
 			if ($hdr->{'Status'} =~ /^20[01234]$/) {
 				my $adts = Plugins::PlayHLS::HLSmpeg2::ParseMPEG2chunk($body, ${*$self}{'_hls_mpeg2_audio_pid'}, ${*$self}{'_hls_mpeg2_metadata_pid'});
 				my $info = _adtsFrames($adts);
@@ -1067,6 +1078,21 @@ sub _assembleBackup {
 	$chunk->{'adts'}     = 1;  # already ADTS - sysread must not parse it as MPEG-TS
 	$chunk->{'chunkref'} = $data;
 	@{${*$self}{'_fo'}}{'fails', 'progress'} = (0, Time::HiRes::time()) if $chunk->{'synthetic'} && ${*$self}{'_fo'};
+}
+
+# Drop the ADTS frames of the first $secs seconds (frames whose midpoint lies before it); data unchanged if not ADTS
+sub _dropLeadingAudio {
+	my ($dataref, $secs) = @_;
+	my $info = _adtsFrames($dataref) or return $dataref;
+	my ($t, $pos) = (0, 0);
+	for my $f (@{$info->{'frames'}}) {
+		my $fd = $f->[2] / $info->{'rate'};
+		last if $t + $fd / 2 >= $secs;
+		$t  += $fd;
+		$pos = $f->[0] + $f->[1];
+	}
+	my $rest = substr($$dataref, $pos);
+	return \$rest;
 }
 
 # Audio format (ADTS profile/sampling/channels) of this stream: remembered from sysread, or taken from a fetched chunk
@@ -1232,23 +1258,20 @@ sub _extendFromBackup {
 #
 sub _failoverCheck {
 	my ($self, $pl) = @_;
-	my $fo = ${*$self}{'_fo'};
+	my $fo     = ${*$self}{'_fo'};
 	my $chunks = ${*$self}{'_chunks'};
-
+	my $tl     = ${*$self}{'_tl'};
 	my $segs   = $pl->{'segments'};
+	my $len    = $fo->{'len'};
 	my $newest = @$segs ? $segs->[-1]{'chunknum'} : undef;
-	my $need   = @$chunks ? $chunks->[-1]{'chunknum'} : ${*$self}{'_played'};
 
 	# The stream ended (EXT-X-ENDLIST): stop; chunks made beyond its end are dropped
 	if ($pl->{'endlist'}) {
 		@$chunks = grep { !$_->{'synthetic'} || $_->{'chunkref'} || (defined $newest && $_->{'chunknum'} <= $newest) } @$chunks;
-	} elsif (!defined $newest || $newest < $need) {
-		$log->info("Normal playlist answers but is behind (newest " . ($newest // 'none') . ", need $need) - backup stream continues");
-		$self->_extendFromBackup;
-		return;
+		return $self->_failoverDone($pl, 0);
 	}
 
-	# Same numbering? Where the next chunk starts by our count, against where the normal timeline puts that number
+	# Where our chunks end: the next chunk number and its start time
 	my ($next, $tn);
 	if (my $last = $chunks->[-1]) {
 		my $lt = $self->_chunkTime($last);
@@ -1256,44 +1279,85 @@ sub _failoverCheck {
 	} elsif ($fo->{'next'}) {
 		($next, $tn) = @{$fo->{'next'}};
 	}
-	my $real = defined $next ? _tlTime(${*$self}{'_tl'}, $next) : undef;
-	if (defined $next && !defined $real && @$segs) {
-		my $ref = $next > $newest ? $segs->[-1] : $segs->[0];
-		my $rt  = _tlTime(${*$self}{'_tl'}, $ref->{'chunknum'});
-		$real = $rt + ($next - $ref->{'chunknum'}) * $fo->{'len'} if defined $rt;
-	}
-	if (!$pl->{'endlist'} && defined $real && $real < $tn - $fo->{'len'} / 2) {
-		# numbers went up (e.g. encoder restart): continue with the normal segments from the time reached
-		$log->warn(sprintf("Segment numbers of the normal stream jumped (segment %s is %.1f s earlier than expected) - continuing from it at the time the backup reached",
-			$next, $tn - $real));
-		${*$self}{'_fo_cut'} = $tn - $fo->{'len'} / 2;   # the chunks made so far are kept, the normal ones follow them
-	} elsif (!$pl->{'endlist'} && defined $real && $real > $tn + $fo->{'len'} / 2) {
-		# numbers went down: the normal chunks would not fit after ours - the backup continues
-		$log->warn(sprintf("Segment numbers of the normal stream went back (segment %s is %.1f s later than expected) - backup stream continues", $next, $real - $tn))
-			unless $fo->{'renumbered'}++;
-		$self->_extendFromBackup;
-		return;
-	} else {
-		my %seg = map { $_->{'chunknum'} => $_ } @$segs;
-		my $back = 0;
-		for my $c (@$chunks) {
-			next unless $c->{'synthetic'} && (my $seg = $seg{$c->{'chunknum'}});
-			my $rt = _tlTime(${*$self}{'_tl'}, $c->{'chunknum'});
-			if ($c->{'chunkref'}) {
-				next;
-			} elsif ($c->{'fetching'}) {
-				$c->{'normal'} = [ $seg->{'url'}, $seg->{'len'}, $rt ];   # fallback if the backup fails now
-				next;
-			}
-			delete @$c{qw(synthetic backup bk_tries bk_deadline retry_at failcount)};
-			@$c{'url', 'len', 't'} = ($seg->{'url'}, $seg->{'len'}, $rt);
-			$back++;
+
+	# Which normal segment number plays at that time - from the timed normal segment nearest to it. If the normal
+	# stream renumbered its segments meanwhile (encoder restart), our chunks are renumbered to match.
+	my ($ref, $rt);
+	if (defined $tn) {
+		for my $seg (@$segs) {
+			my $st = _tlTime($tl, $seg->{'chunknum'});
+			($ref, $rt) = ($seg, $st) if defined $st && (!defined $rt || abs($st - $tn) < abs($rt - $tn));
 		}
-		$fo->{'back'} = $back;
 	}
-	delete ${*$self}{'_fo'};
+	if (defined $ref) {
+		my $steps = ($tn - $rt) / $len;
+		my $m = $ref->{'chunknum'} + ($steps >= 0 ? int($steps + 0.5) : -int(-$steps + 0.5));
+		if (my $d = $m - $next) {
+			$log->warn("Segment numbers of the normal stream changed by $d (encoder restart?) - renumbering the chunks made from the backup");
+			$_->{'chunknum'} += $d for @$chunks;
+			${*$self}{'_played'} += $d;
+			$fo->{'next'}[0] += $d if $fo->{'next'};
+			$next = $m;
+			$fo->{'renumbered'} = 1;
+		}
+	}
+
+	my $need = defined $next ? $next - 1 : (@$chunks ? $chunks->[-1]{'chunknum'} : ${*$self}{'_played'});
+	if (!defined $newest || $newest < $need) {
+		$log->info("Normal playlist answers but is behind (newest " . ($newest // 'none') . ", need $need) - backup stream continues");
+		$self->_extendFromBackup;
+		return $fo->{'renumbered'};
+	}
+
+	# Unfetched chunks made from the backup are taken from the normal stream again. Where the last backup audio
+	# meets the first normal chunk, a difference in timing larger than the timelines' error is corrected:
+	# an overlap is dropped from the normal chunk, a gap is filled by letting the last backup chunk run longer.
+	my $tol = 0.25 + (_tlError($tl) // 0) + (${*$self}{'_bk'} ? (_tlError(${*$self}{'_bk'}{'tl'}) // 0) : 0);
+	my %seg = map { $_->{'chunknum'} => $_ } @$segs;
+	my ($back, $joined) = (0, 0);
+	for my $c (@$chunks) {
+		next unless $c->{'synthetic'} && (my $seg = $seg{$c->{'chunknum'}});
+		my $st = _tlTime($tl, $c->{'chunknum'});
+		if ($c->{'chunkref'}) {
+			next;
+		} elsif ($c->{'fetching'}) {
+			$c->{'normal'} = [ $seg->{'url'}, $seg->{'len'}, $st ];   # fallback if the backup fails now
+			next;
+		}
+		if (!$joined++ && defined $st) {
+			my $r = $st - $c->{'t'};
+			if ($r > $tol && $r < $len) {
+				$log->warn(sprintf("Switch back: normal stream starts %.2f s later than the backup audio - the backup fills the gap", $r));
+				$c->{'len'} += $r;     # stays a backup chunk, up to where the next normal chunk starts
+				next;
+			} elsif ($r < -$tol && -$r < $len) {
+				$log->warn(sprintf("Switch back: normal stream starts %.2f s earlier than the backup audio - overlap dropped", -$r));
+				$c->{'skip'} = -$r;
+			}
+		}
+		delete @$c{qw(synthetic backup bk_tries bk_deadline retry_at failcount)};
+		@$c{'url', 'len', 't'} = ($seg->{'url'}, $seg->{'len'}, $st);
+		$back++;
+	}
+	# no chunk left to convert: the junction is the next normal chunk, appended by _parsePL
+	if (!$joined && defined $next && defined(my $st = _tlTime($tl, $next))) {
+		my $r = $st - $tn;
+		if ($r < -$tol && -$r < $len) {
+			$log->warn(sprintf("Switch back: normal stream starts %.2f s earlier than the backup audio - overlap dropped", -$r));
+			${*$self}{'_fo_skip'} = [ $next, -$r ];
+		} elsif ($r > $tol) {
+			$log->warn(sprintf("Switch back: normal stream starts %.2f s later than the backup audio - short gap", $r));
+		}
+	}
+	$self->_failoverDone($pl, $back);
+	return $fo->{'renumbered'};
+}
+
+sub _failoverDone {
+	my ($self, $pl, $back) = @_;
+	my $fo = delete ${*$self}{'_fo'};
 	$log->warn(sprintf("Normal playlist is back after %.0f s%s - %d segment(s) were made from the backup stream, %d taken from the normal stream again",
-		Time::HiRes::time() - $fo->{'since'}, $pl->{'endlist'} ? ' (stream ended)' : '', $fo->{'made'}, $fo->{'back'} // 0));
+		Time::HiRes::time() - $fo->{'since'}, $pl->{'endlist'} ? ' (stream ended)' : '', $fo->{'made'}, $back));
 }
 
 #
@@ -1318,7 +1382,7 @@ sub _withBackupPL {
 		delete $bk->{'pl_busy'};
 		my $ok = 0;
 
-		$bk->{'pl_ok'} = 0;
+		my $failed = Time::HiRes::time();
 		if ($hdr->{'Status'} eq '200') {
 			$body = Plugins::PlayHLS::m3u8Utils::test_unzip_m3u8($body);
 			my @lines = Plugins::PlayHLS::m3u8Utils::tidym3u8body($body);
@@ -1339,7 +1403,7 @@ sub _withBackupPL {
 				$poll = 4 if $poll < 4;
 				$bk->{'poll_interval'} = $poll;
 				$ok = 1;
-				$bk->{'pl_ok'} = 1;
+				undef $failed;
 				$log->is_debug && $log->debug(sprintf("Backup playlist: %d segments, timeline +/- %.3f s (%d observations), stream +/- %.3f s",
 					scalar @{$pl->{'segments'}}, _tlError($bk->{'tl'}) // -1, $bk->{'tl'}{'n'} // 0, _tlError(${*$self}{'_tl'}) // -1));
 			} else {
@@ -1349,6 +1413,7 @@ sub _withBackupPL {
 			$log->warn("Backup playlist fetch failed Status=" . $hdr->{'Status'} . " Reason: " . $hdr->{'Reason'} . " URL: $bk->{url}");
 		}
 
+		if (defined $failed) { $bk->{'failed_at'} = $failed } else { delete $bk->{'failed_at'} }
 		my @waiters = @{$bk->{'waiters'}};
 		$bk->{'waiters'} = [];
 		$_->($ok) for @waiters;
@@ -1494,6 +1559,9 @@ sub sysread {
 #  So all MPEG2 data (e.g.PIDs, PES, program number) are self contained.
 
 				my $mpegdata = Plugins::PlayHLS::HLSmpeg2::ParseMPEG2chunk(${$chunks->[0]->{'chunkref'}},$hls_mpeg2_audio_pid, $hls_mpeg2_metadata_pid);
+				if ((my $skip = delete $chunks->[0]->{'skip'}) && $mpegdata) {
+					$mpegdata = _dropLeadingAudio($mpegdata, $skip);
+				}
 				$chunks->[0]->{'chunkref'} = $chunkref = $mpegdata;
 				$chunks->[0]->{'adts'} = 1;
 

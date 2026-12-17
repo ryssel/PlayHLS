@@ -129,7 +129,7 @@ perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
 These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
-retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (121 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (131 tests) covers the
 timeline, the ADTS cutting, the backup path with its fallbacks, the playlist failover (outage with the backup
 carrying playback, switch back, both down, backup stalled or unusable), and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.
