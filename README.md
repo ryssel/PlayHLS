@@ -63,8 +63,9 @@ encoder and CDN path (HLS spec, section 6.2.3). 2.13.0 uses it to fill the gap:
 5. Playback never waits long for the backup. Each missing segment may wait as long as the audio buffered ahead
    of it lasts, less 2 s, and at most 20 s (`BACKUP_MAX_WAIT`). That audio is the rest of the playing segment plus
    the segments already fetched or being filled from the backup. Requests time out before that. With less than
-   3 s to spare, it still waits 3 s (`BACKUP_EMPTY_WAIT`, since 2.14.0; 2.13.0 skipped at once). When the time is
-   up, PlayHLS uses the part the backup covers, or skips the segment.
+   3 s to spare, it still waits 3 s (`BACKUP_EMPTY_WAIT`, since 2.14.0; 2.13.0 skipped at once), unless the
+   backup's last request failed: then it is skipped at once. When the time is up, PlayHLS uses the part the
+   backup covers, or skips the segment.
 
 The segment numbers on the two streams differ, and their segment boundaries do not line up (on DR they are about
 2.5 s apart). That is why the matching uses time and not sequence numbers. On live data from 17 DR channels, a segment rebuilt
@@ -81,8 +82,9 @@ On 17 December 2026 DR's normal P4 media playlist answered 404 for 76 s. 2.13.0 
 segments, so it retried the playlist while the buffer ran dry, and there was silence. 2.14.0 lets the backup
 stream carry playback until the normal playlist is back:
 
-1. At the first failed fetch of the normal playlist (live stream, backup known, AAC in MPEG-TS, with
-   `PROGRAM-DATE-TIME`), PlayHLS continues the chunk list from the backup. Each new chunk gets the next chunk
+1. From the first failed fetch of the normal playlist (live stream, backup known, AAC in MPEG-TS, with
+   `PROGRAM-DATE-TIME`), PlayHLS continues the chunk list from the backup once the audio ahead is down to two
+   segments (`FAILOVER_LOW_SEGS`), so a single failed fetch changes nothing you hear. Each new chunk gets the next chunk
    number of the normal stream and a start time continued from its timeline at the average segment length. It
    is filled from the backup segments that cover that time, as in 2.13.0, so the chunks join without gap or
    overlap. Chunks are only made as far as the backup playlist reaches.
@@ -90,7 +92,10 @@ stream carry playback until the normal playlist is back:
    its segments can be used, the stream stays open past the 10 retries. If both fail, it closes as before.
 3. When the normal playlist is back and has reached the chunks made from the backup, the ones not fetched yet
    are fetched from the normal stream again, and new chunks follow as usual. If it answers but is behind, the
-   backup keeps going until it catches up.
+   backup keeps going until it catches up. If its segment numbers jumped (encoder restart), it continues from
+   the normal segment at the time the backup reached. If it ended (`EXT-X-ENDLIST`), the failover stops.
+   With a backup known, the live playlist times out after 10 s (5 s during failover), and while the backup
+   plays, chunks keep being made every 2 s even if a playlist request hangs.
 4. The log (warn level) shows one line when the backup takes over, the first `Using backup stream` line, and
    one line when the normal playlist is back, with how many segments came from the backup. While the backup
    plays, the playlist retry is logged at warn every 20th attempt. When the backup cannot be used, the reason is
@@ -124,7 +129,7 @@ perl -It/stubs t/backup_stream.t ./HLSPLAY.pm ./HLSPL.pm
 ```
 
 These are offline tests with stubbed LMS modules and scripted HTTP responses. `live_retry.t` (11 tests) covers the
-retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (109 tests) covers the
+retries. The original 2.12 fails the 6 tests that cover live streams. `backup_stream.t` (121 tests) covers the
 timeline, the ADTS cutting, the backup path with its fallbacks, the playlist failover (outage with the backup
 carrying playback, switch back, both down, backup stalled or unusable), and how the backup is picked from the master playlist. `t/`, `build.py` and this README are not
 part of the plugin zip.
