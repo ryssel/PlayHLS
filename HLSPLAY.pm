@@ -515,7 +515,7 @@ sub _parsePL {
 	if ( (${*$self}{'_played'} == 0 ) && !${*$self}{'_pl_started'} && $notendlist && (scalar (@chunks) > 3))  {
 		@chunks = splice @chunks, -3 , 3;
 	} 
-	${*$self}{'_pl_started'} = 1;
+	${*$self}{'_pl_started'} = 1 if @chunks;   # an empty first playlist does not count
 
 	$log->info("Playlist No: $chunknum  Url: $url , refetch=" . ${*$self}{'_pl_oldrefetch'} . ' interval: '.  (${*$self}{'_pl_oldrefetch'} - ${*$self}{'_pl_prevrefetch'}) )  ;
 
@@ -1155,14 +1155,23 @@ sub _backupFailed {
 # with the backup audio before this one ($t0 = where it was to start) is dropped from it.
 sub _moveJunction {
 	my ($self, $chunk, $t0) = @_;
-	my ($next) = grep { $_->{'chunknum'} == $chunk->{'chunknum'} + 1 } @{${*$self}{'_chunks'}};
+	my $num = $chunk->{'chunknum'};
+	my ($prev) = grep { $_->{'chunknum'} == $num - 1 } @{${*$self}{'_chunks'}};
+	my ($next) = grep { $_->{'chunknum'} == $num + 1 } @{${*$self}{'_chunks'}};
+	# a correction still waiting for the next chunk to be listed was made for backup audio before it: gone too
+	delete ${*$self}{'_fo_junction'} if ${*$self}{'_fo_junction'} && ${*$self}{'_fo_junction'}[0] == $num + 1;
+	delete ${*$self}{'_fo_skip'}     if ${*$self}{'_fo_skip'}     && ${*$self}{'_fo_skip'}[0] == $num + 1;
 	if ($next && $next->{'junction'}) {
 		delete @$next{qw(skip junction)};
 	} elsif ($next && $next->{'gap'} && $next->{'normal'} && !$next->{'chunkref'} && !$next->{'fetching'}) {
 		delete @$next{qw(synthetic backup bk_tries bk_deadline retry_at failcount gap)};
 		@$next{'url', 'len', 't'} = @{delete $next->{'normal'}};
 	}
-	return unless defined $t0 && defined $chunk->{'t'};
+	# the overlap is with backup audio before this chunk: only if the chunk before it came from the backup
+	my $afterBackup = $prev ? $prev->{'synthetic'}
+		: (${*$self}{'_played'} == $num - 1 && ${*$self}{'_played_bk'});
+	delete @$chunk{qw(skip junction)};
+	return unless $afterBackup && defined $t0 && defined $chunk->{'t'};
 	my $r = $chunk->{'t'} - $t0;
 	if ($r < -$self->_junctionTol && -$r < $chunk->{'len'}) {
 		$log->warn(sprintf("Switch back: normal stream starts %.2f s earlier than the backup audio - overlap dropped", -$r));
@@ -1676,6 +1685,7 @@ sub sysread {
 				my $played = shift @$chunks;
 				
 				${*$self}{'_played'} = $played->{'chunknum'};
+				${*$self}{'_played_bk'} = $played->{'synthetic'} ? 1 : 0;   # made from the backup
 				$log->is_info && $log->info("played [$played->{chunknum}]");
 			} else {
 				$chunks->[0]->{'nextpos'} = $nextpos;
@@ -1721,6 +1731,7 @@ sub sysread {
 			if ($nextpos >= length($$chunkref)) {
 				my $played = shift @$chunks;
 				${*$self}{'_played'} = $played->{'chunknum'};
+				${*$self}{'_played_bk'} = $played->{'synthetic'} ? 1 : 0;   # made from the backup
 				$log->is_info && $log->info("played [$played->{chunknum}]");
 			} else {
 				$chunks->[0]->{'nextpos'} = $nextpos;
@@ -1755,6 +1766,7 @@ sub sysread {
 			if ($nextpos >= length($$chunkref)) {
 				my $played = shift @$chunks;
 				${*$self}{'_played'} = $played->{'chunknum'};
+				${*$self}{'_played_bk'} = $played->{'synthetic'} ? 1 : 0;   # made from the backup
 				$log->is_info && $log->info("played [$played->{chunknum}]");
 			} else {
 				$chunks->[0]->{'nextpos'} = $nextpos;

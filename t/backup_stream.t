@@ -657,7 +657,7 @@ for my $v ([-2, 'earlier'], [3, 'later']) {   # V3 (review 3) normal timing off 
 	$ROUTE{"https://cdn/live/s/n-106.ts"} = [404, '']; ${*$s}{_adts_key} = '1/3/2';
 	for (1 .. 3) { delete $c7->{retry_at}; $s->_fetchChunk($c7) }   # 107 filled from the backup
 	$s->_backupFailed($c6, 'test');   # 106 falls back to normal: the junction moves to 106
-	t('Y2 107 filled, its overlap undone (106 now carries it): all 320 frames kept', $c7->{chunkref} && labels(${$c7->{chunkref}}) == 320 && !$c7->{skip} && $c6->{skip});
+	t('Y2 107 filled, its overlap undone: all 320 frames kept', $c7->{chunkref} && labels(${$c7->{chunkref}}) == 320 && !$c7->{skip} && !$c6->{skip});
 }
 for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk falls back to the normal stream: the junction moves to it
 	my ($shift, $how) = @$v;
@@ -667,7 +667,7 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 	t("W5 $how: correction set on 107", $shift < 0 ? $c7->{skip} : $c7->{gap});
 	$s->_backupFailed($c6, 'test');
 	if ($shift < 0) {
-		t('W5 overlap: moved to 106 (now normal), removed from 107', !$c6->{synthetic} && $c6->{skip} && near($c6->{skip}, $t6 - $c6->{t}, 0.01) && !$c7->{skip});
+		t('W5 overlap: removed from 107; 106 (now normal) follows normal 105, nothing dropped', !$c6->{synthetic} && !$c6->{skip} && !$c7->{skip});
 	} else {
 		t('W5 gap: 107 no longer runs on from the backup, taken from the normal stream', !$c6->{synthetic} && !$c7->{synthetic}
 			&& !$c7->{gap} && $c7->{url} eq 'https://cdn/live/s/n-106.ts' && near($c7->{len}, 6.82667, 0.001));
@@ -711,6 +711,33 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 	$ROUTE{$N} = [200, playlist(0, $T + 5 * $SEG, 10, 'n')]; plfail($s);   # 1..10; 3 starts where 108 would
 	t('X5 renumbered by -105, all of 1..10 kept', grep({ /changed by -105/ } @LOG) && ${*$s}{_played} == 0
 		&& join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '1,2,3,4,5,6,7,8,9,10');
+}
+
+{   # Z1 (review 7) an empty first playlist: the first playlist with segments is still trimmed to the last 3
+	my $s = stream(ok103 => 1, first => "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-TARGETDURATION:7\n");
+	${*$s}{_chunks} = []; ${*$s}{_played} = 0;
+	$ROUTE{$N} = [200, playlist(100, $T, 10, 'n')]; plfail($s);
+	t('Z1 empty first playlist, then 10 segments: starts 3 from the end', join(',', map { $_->{chunknum} } @{${*$s}{_chunks}}) eq '108,109,110');
+}
+{   # Z2 (review 7) a busy backup chunk falls back to normal: overlap dropped only if the chunk before it was backup audio
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
+	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107)); $c6->{fetching} = $c7->{fetching} = 1;
+	$ROUTE{$N} = [200, playlist(103, $T + 3 * $SEG - 2, 6, 'n')]; plfail($s);   # 104..109, normal 2 s earlier; 108 corrected
+	t('Z2 108 carries the overlap', chunk($s, 108) && chunk($s, 108)->{skip});
+	$s->_backupFailed($c7, 'test');   # 107 after backup 106: overlap moves to 107
+	t('Z2 107 (after backup 106) gets the overlap, 108 loses it', $c7->{skip} && $c7->{skip} > 1.3 && !chunk($s, 108)->{skip});
+	$s->_backupFailed($c6, 'test');   # 106 after normal 105; 107 now follows normal 106
+	t('Z2 106 after normal 105: nothing dropped; 107 loses its overlap', !$c6->{skip} && !$c7->{skip});
+}
+{   # Z3 (review 7) a correction waiting for the next chunk is dropped when the chunk before it falls back to normal
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
+	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107)); $c6->{chunkref} = \segdata('B'); $c6->{adts} = 1; $c7->{fetching} = 1;
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 5, 'n')]; plfail($s);   # 103..107: 108 not listed yet
+	t('Z3 junction waits for 108', ${*$s}{_fo_junction} && ${*$s}{_fo_junction}[0] == 108);
+	$s->_backupFailed($c7, 'test');
+	t('Z3 107 falls back after backup 106: overlap on 107, waiting junction gone', $c7->{skip} && !${*$s}{_fo_junction});
+	$ROUTE{$N} = [200, playlist(103, $T + 3 * $SEG - 2, 5, 'n')]; plfail($s);   # 108 listed
+	t('Z3 108 follows normal 107: nothing dropped', chunk($s, 108) && !chunk($s, 108)->{skip});
 }
 
 # ---------------------------------------------------------------- master playlist
