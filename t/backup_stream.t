@@ -142,7 +142,7 @@ sub stream {
 	%ROUTE = (); @GETS = ();
 	# normal: seq 100, chunks 101..105 at T + i*SEG; backup: seq 50, starts 2 s earlier (whole-second PDT)
 	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [200, segdata("N" . (101 + $_))] for 0 .. 39;
-	$ROUTE{"https://cdn/live/s/n-102.ts"} = [404, ''] unless $o{ok103};
+	$ROUTE{"https://cdn/live/s/n-102.ts"} = [$o{status103} // 404, ''] unless $o{ok103};
 	$ROUTE{"https://cdn/live/s/n-" . (100 + $_) . ".ts"} = [404, ''] for $o{normal_404} ? (0 .. 4) : ();
 	my $bn = $o{backup_segments} // 6;
 	$ROUTE{$B} = [200, playlist(50, $T - 2, $bn, 'b')] unless $o{no_backup_pl};
@@ -738,6 +738,51 @@ for my $v ([-2, 'overlap'], [3, 'gap']) {   # W5 (review 4) in-flight chunk fall
 	t('Z3 107 falls back after backup 106: overlap on 107, waiting junction gone', $c7->{skip} && !${*$s}{_fo_junction});
 	$ROUTE{$N} = [200, playlist(103, $T + 3 * $SEG - 2, 5, 'n')]; plfail($s);   # 108 listed
 	t('Z3 108 follows normal 107: nothing dropped', chunk($s, 108) && !chunk($s, 108)->{skip});
+}
+
+{   # AA1 (review 8) a skipped chunk is no backup audio: a fallback after it gets no overlap dropped
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 8); $ROUTE{$N} = [404, '']; fostart($s);
+	my ($c6, $c7) = (chunk($s, 106), chunk($s, 107)); $c7->{fetching} = 1; ${*$s}{_played_bk} = 1;   # 105 played as if from the backup
+	$ROUTE{$N} = [200, playlist(102, $T + 2 * $SEG - 2, 6, 'n')]; plfail($s);   # 103..108, normal 2 s earlier
+	$s->_skipChunk($c6); $s->_backupFailed($c7, 'test');
+	t('AA1 106 skipped, 107 falls back to normal: nothing dropped from it', !$c7->{synthetic} && !$c7->{skip});
+}
+{   # AA2 (review 8) a segment server that does not answer: short timeout, then the backup at once (no 3 x 30 s)
+	@TIMEOUTS = (); @GETS = ();
+	my $s = stream(status103 => 595, at_head => 1); my $c = chunk($s, 103);
+	my ($i) = grep { $GETS[$_] =~ /n-102\.ts/ } 0 .. $#GETS;
+	t('AA2 segment request timeout 10 s when the backup can take over', defined $i && $TIMEOUTS[$i] == 10);
+	t('AA2 no answer: backup tried after the first attempt', grep { /Segment \[103\] failed after 1 attempts Status=595 .* trying backup stream/ } @LOG);
+	my $s2 = stream(status103 => 404, at_head => 1);
+	t('AA2 a 404 is still retried first', !chunk($s2, 103)->{backup} && chunk($s2, 103)->{retry_at});
+	my $s3 = stream(status103 => 595, at_head => 1, no_backup => 1);
+	t('AA2 no backup: 30 s timeout and retries as before', !chunk($s3, 103)->{backup} && chunk($s3, 103)->{retry_at});
+	my $s4 = stream(ok103 => 1); my $c4 = chunk($s4, 104); delete $c4->{chunkref}; $c4->{failcount} = 1;
+	my $failing = $s4->_audioAhead; $c4->{failcount} = 0; my $waiting = $s4->_audioAhead;
+	t('AA2 a failing segment is not counted as audio ahead', $waiting - $failing > 6);
+}
+{   # AA3 (review 8) segment lengths vary: chunks made at the average drift a number; renumbered, the failover ends
+	my $plv = sub { my ($seq, $pdt, $lens) = @_;
+		join "\n", '#EXTM3U', '#EXT-X-VERSION:3', "#EXT-X-MEDIA-SEQUENCE:$seq", '#EXT-X-TARGETDURATION:10',
+			'#EXT-X-PROGRAM-DATE-TIME:' . iso($pdt), (map { ("#EXTINF:$lens->[$_], no desc", 'n-' . ($seq + $_) . '.ts') } 0 .. $#$lens), '' };
+	my $s = stream(ok103 => 1, low => 1, backup_segments => 12, first => $plv->(100, $T, [6.4, 6.4, 6.4, 6.4, 3.2]));
+	$ROUTE{$N} = [404, '']; fostart($s);
+	t('AA3 chunks made at the average 5.76 s', synth($s) =~ /^106,/ && near(${*$s}{_fo}{len}, 5.76, 0.01));
+	my $rounds;
+	for my $k (0 .. 5) {
+		my $last = ${*$s}{_chunks}[-1]; played_to($s, $last ? $last->{chunknum} : ${*$s}{_played});
+		my $newest = 112 + $k; my $first = $newest - 5;
+		$ROUTE{$N} = [200, $plv->($first - 1, $T + 28.8 + ($first - 106) * 6.4, [(6.4) x 6])];
+		backup_grows($s, 12 + $k); plfail($s);
+		if (!${*$s}{_fo}) { $rounds = $k + 1; last }
+	}
+	t('AA3 failover ends at once (round ' . ($rounds // 'never') . '), drift renumbered', ($rounds // 0) == 1 && grep { /drifted -1/ } @LOG);
+	# the next normal chunk (113 in the normal numbering) starts where the backup audio ended
+	$ROUTE{$N} = [200, $plv->(107, $T + 28.8 + 2 * 6.4, [(6.4) x 6])]; plfail($s);   # 108..113
+	# backup audio ran to T+74.9, normal 113 starts at T+73.6: about 1.3 s overlap (PDT whole seconds: +/- 0.5) is dropped, no gap
+	my $c13 = chunk($s, 113);
+	t('AA3 next normal chunk 113 joins the backup audio: the small overlap dropped, no gap',
+		$c13 && $c13->{skip} && $c13->{skip} > 0.7 && $c13->{skip} < 2.5 && !grep { /short gap/ } @LOG);
 }
 
 # ---------------------------------------------------------------- master playlist

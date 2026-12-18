@@ -50,6 +50,7 @@ use constant PL_MAX_RETRIES    => 10; # consecutive failed playlist fetches befo
 use constant PL_RETRY_DELAY    => 3;  # secs between playlist retries
 use constant CHUNK_MAX_RETRIES => 3;  # attempts per segment before skipping it (live) or aborting (VOD)
 use constant CHUNK_RETRY_DELAY => 1;  # secs between segment retries
+use constant CHUNK_BACKUP_TIMEOUT => 10; # segment request timeout (secs) on a live stream the backup stream can take over
 # Live streams with a redundant (backup) variant in the master playlist: a segment that cannot be fetched
 # is rebuilt from the backup stream, aligned by EXT-X-PROGRAM-DATE-TIME and cut on AAC (ADTS) frame boundaries.
 use constant BACKUP_POLL_INTERVAL => 60; # max secs between background fetches of the backup playlist (sharpens its timeline);
@@ -477,7 +478,10 @@ sub _parsePL {
 			my $lastt = _tlTime(${*$self}{'_tl'}, $lastseg->{'chunknum'});
 			my $len   = $pl->{'duration'} / scalar @{$pl->{'segments'}};
 			if (defined $lastt && $len > 0 && $lastseg->{'len'} > 0) {
-				${*$self}{'_pl_end'} = { 'chunknum' => $lastseg->{'chunknum'} + 1, 't' => $lastt + $lastseg->{'len'}, 'len' => $len };
+				# how far a segment length strays from the average: bounds how far chunks made at the average drift
+				my $dev = 0;
+				for (@{$pl->{'segments'}}) { my $e = abs($_->{'len'} - $len); $dev = $e if $e > $dev }
+				${*$self}{'_pl_end'} = { 'chunknum' => $lastseg->{'chunknum'} + 1, 't' => $lastt + $lastseg->{'len'}, 'len' => $len, 'dev' => $dev };
 			} else {
 				delete ${*$self}{'_pl_end'};
 			}
@@ -832,7 +836,7 @@ sub _fetchChunk {
 		$log->is_info && $log->info(" GET [$chunk->{chunknum}] on url >>$url<<");
 		$chunk->{'requestobj'}  = http_request (	GET => $url,
 						headers => { 'User-Agent' => $useragentstring },
-						timeout => HTTP_GET_TIMEOUT,
+						timeout => $self->_failoverPossible ? CHUNK_BACKUP_TIMEOUT : HTTP_GET_TIMEOUT,
 						cookie_jar => ${*$self}{'_cookies'},
 					sub {
 							my ($body, $hdr) = @_;
@@ -857,7 +861,10 @@ sub _fetchChunk {
 								my $fatal  = ($status >= 400 && $status <= 511 && $status != 504);
 								my $tries  = ++$chunk->{'failcount'};
 
-								if ($tries < CHUNK_MAX_RETRIES || (!$fatal && ${*$self}{'_pl_noupdate'})) {
+								# a server that does not answer at all (timeout, connection error) is not retried when the
+								# backup stream can fill the segment: the retries could take longer than the audio buffered
+								my $hung = $status =~ /^59[56]$/ && $self->_failoverPossible;
+								if (($tries < CHUNK_MAX_RETRIES && !$hung) || (!$fatal && ${*$self}{'_pl_noupdate'})) {
 									# Retry after a short delay (VOD keeps the original unlimited retry for non-fatal errors)
 									$log->warn("Retry $tries/" . CHUNK_MAX_RETRIES . " after error fetching [$chunk->{chunknum}] Status=$status Reason: ". $hdr->{'Reason'}. " Fetch time $fetchtime ms ");
 									$chunk->{'retry_at'} = Time::HiRes::time() + CHUNK_RETRY_DELAY;
@@ -893,7 +900,10 @@ sub _skipChunk {
 	my $chunks = ${*$self}{'_chunks'};
 
 	@$chunks = grep { $_ != $chunk } @$chunks;
-	${*$self}{'_played'} = $chunk->{'chunknum'} if ($chunk->{'chunknum'} > ${*$self}{'_played'});
+	if ($chunk->{'chunknum'} > ${*$self}{'_played'}) {
+		${*$self}{'_played'}    = $chunk->{'chunknum'};
+		${*$self}{'_played_bk'} = 0;   # no audio from it: what came before is not known to be backup audio
+	}
 }
 
 #
@@ -1204,7 +1214,8 @@ sub _playlistFailover {
 		}
 		my $now = Time::HiRes::time();
 		delete ${*$self}{'_fo_junction'};   # from an earlier failover, no longer meaningful
-		${*$self}{'_fo'} = { 'since' => $now, 'progress' => $now, 'made' => 0, 'fails' => 0, 'len' => ${*$self}{'_pl_end'}{'len'} };
+		${*$self}{'_fo'} = { 'since' => $now, 'progress' => $now, 'made' => 0, 'fails' => 0, 'len' => ${*$self}{'_pl_end'}{'len'},
+		                     'dev' => ${*$self}{'_pl_end'}{'dev'} // 0 };
 		$log->warn("Normal playlist failed ($err) - continuing from the backup stream $bk->{url}");
 	}
 
@@ -1242,6 +1253,9 @@ sub _audioAhead {
 	my $self = shift;
 	my $ahead = 0;
 	for my $c (@{${*$self}{'_chunks'}}) {
+		# a segment that failed, or has hung for a while, is no audio to count on
+		next if !$c->{'chunkref'} && ($c->{'failcount'}
+			|| ($c->{'fetching'} && $c->{'requesttime'} && Time::HiRes::time() - $c->{'requesttime'} > CHUNK_RETRY_DELAY + 2));
 		my $size = $c->{'chunkref'} ? length(${$c->{'chunkref'}} // '') : 0;
 		$ahead += ($c->{'nextpos'} && $size) ? $c->{'len'} * (1 - $c->{'nextpos'} / $size) : $c->{'len'};
 	}
@@ -1339,34 +1353,52 @@ sub _failoverCheck {
 		($next, $tn) = @{$fo->{'next'}};
 	}
 
-	# Which normal segment number plays at that time - from the timed normal segment nearest to it. If the normal
-	# stream renumbered its segments meanwhile (encoder restart), our chunks are renumbered to match.
+	# Chunks up to the last one already filled or being filled from the backup stay backup audio (a chunk waiting to
+	# retry can be passed by the next one), so the audio switches back once, after it. The switch back (junction) is
+	# at the first unfetched chunk made from the backup after those, or else where our chunks end.
+	my $busy = -1;
+	for my $i (0 .. $#$chunks) {
+		$busy = $i if $chunks->[$i]{'synthetic'} && ($chunks->[$i]{'chunkref'} || $chunks->[$i]{'fetching'});
+	}
+	my ($jc) = grep { $chunks->[$_]{'synthetic'} && !$chunks->[$_]{'chunkref'} && !$chunks->[$_]{'fetching'} } ($busy + 1 .. $#$chunks);
+	$jc = $chunks->[$jc] if defined $jc;
+	my ($jn, $jt) = $jc ? ($jc->{'chunknum'}, $jc->{'t'}) : ($next, $tn);
+
+	# Which normal segment number plays at the junction - from the timed normal segment nearest to it. If the normal
+	# stream renumbered its segments (encoder restart), or our chunks, made at the average length, drifted from its
+	# numbering, our chunks are renumbered to match.
 	my ($ref, $rt);
-	if (defined $tn) {
+	if (defined $jt) {
 		for my $seg (@$segs) {
 			my $st = _tlTime($tl, $seg->{'chunknum'});
-			($ref, $rt) = ($seg, $st) if defined $st && (!defined $rt || abs($st - $tn) < abs($rt - $tn));
+			($ref, $rt) = ($seg, $st) if defined $st && (!defined $rt || abs($st - $jt) < abs($rt - $jt));
 		}
 	}
 	if (defined $ref) {
 		# counted from the end of the reference segment when it starts before that time, so a short or long
 		# reference segment is not mistaken for a jump in the numbering
-		my ($base, $bt) = $rt <= $tn ? ($ref->{'chunknum'} + 1, $rt + $ref->{'len'}) : ($ref->{'chunknum'}, $rt);
-		my $steps = ($tn - $bt) / $len;
+		my ($base, $bt) = $rt <= $jt ? ($ref->{'chunknum'} + 1, $rt + $ref->{'len'}) : ($ref->{'chunknum'}, $rt);
+		my $steps = ($jt - $bt) / $len;
 		my $m = $base + ($steps >= 0 ? int($steps + 0.5) : -int(-$steps + 0.5));
-		# only when the numbers themselves show a restart (the sequence went down, or the playlist starts beyond
-		# where we are); otherwise a difference comes from timing (drift, a jump of the clock) and is ignored
-		my $jumped = $pl->{'seq_down'} || (@$segs && $segs->[0]{'chunknum'} > $next);
-		if ((my $d = $m - $next) && $jumped) {
-			$log->warn("Segment numbers of the normal stream changed by $d (encoder restart?) - renumbering the chunks made from the backup");
+		# A difference is taken when the numbers themselves show a restart (the sequence went down, or the playlist
+		# starts beyond where we are), or when it is no more than the segment lengths can have drifted. Otherwise it
+		# comes from the clock (a jump of the PDT) and is ignored.
+		my $jumped = $pl->{'seq_down'} || (@$segs && $segs->[0]{'chunknum'} > $jn);
+		my $d      = $m - $jn;
+		my $drift  = $fo->{'made'} * ($fo->{'dev'} // 0) + $self->_junctionTol;
+		if ($d && ($jumped || abs($d) * $len <= $drift + $len / 2)) {
+			$log->warn($jumped ? "Segment numbers of the normal stream changed by $d (encoder restart?) - renumbering the chunks made from the backup"
+			                   : "Chunks made from the backup drifted $d from the normal stream's numbering (segment lengths vary) - renumbering them");
 			$_->{'chunknum'} += $d for @$chunks;
 			${*$self}{'_played'} += $d;
 			$fo->{'next'}[0] += $d if $fo->{'next'};
-			$next = $m;
+			$next += $d if defined $next;
+			$jn = $m;
 			$fo->{'renumbered'} = 1;
 		}
 	}
 
+	# the normal playlist must list every chunk made (a stale playlist must not end the failover)
 	my $need = defined $next ? $next - 1 : (@$chunks ? $chunks->[-1]{'chunknum'} : ${*$self}{'_played'});
 	if ($pl->{'endlist'}) {
 		# the stream ended (EXT-X-ENDLIST): chunks made beyond its end are dropped, the rest are taken from it below
@@ -1382,12 +1414,6 @@ sub _failoverCheck {
 	# an overlap is dropped from the normal chunk, a gap is filled by letting the last backup chunk run longer.
 	my $tol = $self->_junctionTol;
 	my %seg = map { $_->{'chunknum'} => $_ } @$segs;
-	# Chunks up to the last one already filled or being filled from the backup stay backup audio (a chunk waiting to
-	# retry can be passed by the next one), so the audio switches back once, after it.
-	my $busy = -1;
-	for my $i (0 .. $#$chunks) {
-		$busy = $i if $chunks->[$i]{'synthetic'} && ($chunks->[$i]{'chunkref'} || $chunks->[$i]{'fetching'});
-	}
 	my ($back, $joined) = (0, 0);
 	for my $i (0 .. $#$chunks) {
 		my $c = $chunks->[$i];

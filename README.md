@@ -95,8 +95,11 @@ stream carry playback until the normal playlist is back:
    are fetched from the normal stream again, and new chunks follow as usual. If it answers but is behind, the
    backup keeps going until it catches up. If its segment numbers jumped (encoder restart), it continues from
    the normal segment at the time the backup reached. If it ended (`EXT-X-ENDLIST`), the failover stops.
-   With a backup known, the live playlist times out after 10 s (5 s during failover), and while the backup
-   plays, chunks keep being made every 2 s even if a playlist request hangs.
+   If the chunks made at the average segment length drifted from the normal numbering (segment lengths vary),
+   they are renumbered, as far as the lengths in the playlist can explain it.
+   With a backup that can take over, the live playlist times out after 10 s (5 s during failover) and a segment
+   after 10 s; a segment server that does not answer at all goes to the backup after the first attempt. While
+   the backup plays, chunks keep being made every 2 s even if a playlist request hangs.
 4. The log (warn level) shows one line when the backup takes over, the first `Using backup stream` line, and
    one line when the normal playlist is back, with how many segments came from the backup. While the backup
    plays, the playlist retry is logged at warn every 20th attempt. When the backup cannot be used, the reason is
